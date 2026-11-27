@@ -3,9 +3,131 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
+
+var (
+	dns1123LabelRe     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	dns1123SubdomainRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	hhmmRe             = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
+)
+
+// ValidateDNS1123Label validates a Kubernetes DNS-1123 label (e.g., Namespace).
+func ValidateDNS1123Label(name string) error {
+	if name == "" || len(name) > 63 {
+		return fmt.Errorf("invalid DNS-1123 label %q: must be 1-63 characters", name)
+	}
+	if !dns1123LabelRe.MatchString(name) {
+		return fmt.Errorf("invalid DNS-1123 label %q: must consist of lowercase alphanumeric characters or '-'", name)
+	}
+	return nil
+}
+
+// ValidateDNS1123Subdomain validates a Kubernetes DNS-1123 subdomain (e.g., Deployment/Service/Resource name).
+func ValidateDNS1123Subdomain(name string) error {
+	if name == "" || len(name) > 253 {
+		return fmt.Errorf("invalid DNS-1123 name %q: must be 1-253 characters", name)
+	}
+	if !dns1123SubdomainRe.MatchString(name) {
+		return fmt.Errorf("invalid DNS-1123 name %q: must consist of lowercase alphanumeric characters, '-' or '.'", name)
+	}
+	return nil
+}
+
+// ValidateRelativePath validates a repository-relative POSIX path without traversal or leading slashes.
+func ValidateRelativePath(p string) error {
+	if p == "" {
+		return errors.New("path must not be empty")
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || strings.Contains(p, "\\") {
+		return fmt.Errorf("path %q must be relative with forward slashes", p)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("path %q contains control characters", p)
+		}
+	}
+	segments := strings.Split(p, "/")
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("path %q contains invalid segment %q", p, seg)
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return fmt.Errorf("path %q escapes repository root", p)
+	}
+	return nil
+}
+
+// ValidateGitBranchName validates a Git branch name against injection and ref format rules.
+func ValidateGitBranchName(branch string) error {
+	if branch == "" {
+		return errors.New("git branch name must not be empty")
+	}
+	if strings.HasPrefix(branch, "-") || strings.HasPrefix(branch, "/") || strings.HasPrefix(branch, ".") {
+		return fmt.Errorf("invalid git branch name %q", branch)
+	}
+	if strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") || strings.HasSuffix(branch, ".lock") {
+		return fmt.Errorf("invalid git branch name %q", branch)
+	}
+	if strings.Contains(branch, "..") || strings.Contains(branch, "@{") || strings.Contains(branch, "//") {
+		return fmt.Errorf("invalid git branch name %q", branch)
+	}
+	for _, r := range branch {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid git branch name %q: contains whitespace or control characters", branch)
+		}
+		if strings.ContainsRune("~^:?*[\\", r) {
+			return fmt.Errorf("invalid git branch name %q: contains forbidden character %q", branch, r)
+		}
+	}
+	return nil
+}
+
+// ValidateHTTPURL validates that an optional URL uses strictly http:// or https:// scheme.
+func ValidateHTTPURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid URL %q: contains control characters", raw)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("invalid URL scheme %q: only http and https are allowed", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid URL %q: missing host", raw)
+	}
+	return nil
+}
+
+// ValidateHHMM validates a strict 24-hour UTC time string (00:00-23:59).
+func ValidateHHMM(v string) error {
+	m := hhmmRe.FindStringSubmatch(v)
+	if len(m) != 3 {
+		return fmt.Errorf("must be strict HH:MM (00:00-23:59), got %q", v)
+	}
+	h, _ := strconv.Atoi(m[1])
+	min, _ := strconv.Atoi(m[2])
+	if h < 0 || h > 23 || min < 0 || min > 59 {
+		return fmt.Errorf("out-of-range time %q", v)
+	}
+	return nil
+}
 
 type HubMode string
 
@@ -80,6 +202,7 @@ type ProposalStatus string
 const (
 	ProposalStatusDenied   ProposalStatus = "denied"
 	ProposalStatusProposed ProposalStatus = "proposed"
+	ProposalStatusMerging  ProposalStatus = "merging"
 	ProposalStatusApproved ProposalStatus = "approved"
 	ProposalStatusSynced   ProposalStatus = "synced"
 	ProposalStatusRejected ProposalStatus = "rejected"
@@ -119,6 +242,15 @@ func (c *Cluster) Validate() error {
 	}
 	if c.OnboardingPath != "import" {
 		return fmt.Errorf("unsupported V1 onboarding_path %q: V1 supports existing cluster import only", c.OnboardingPath)
+	}
+	if err := ValidateHTTPURL(c.APIServerURL); err != nil {
+		return fmt.Errorf("api_server_url: %w", err)
+	}
+	if err := ValidateHTTPURL(c.MonitoringURL); err != nil {
+		return fmt.Errorf("monitoring_url: %w", err)
+	}
+	if err := ValidateHTTPURL(c.PrometheusURL); err != nil {
+		return fmt.Errorf("prometheus_url: %w", err)
 	}
 	return nil
 }
@@ -162,14 +294,26 @@ func (g *GitBinding) Validate() error {
 	if strings.TrimSpace(g.BaseBranch) == "" {
 		g.BaseBranch = "main"
 	}
+	if err := ValidateGitBranchName(g.BaseBranch); err != nil {
+		return fmt.Errorf("base_branch: %w", err)
+	}
 	if strings.TrimSpace(g.ManifestRoot) == "" {
 		g.ManifestRoot = "workloads"
+	}
+	if err := ValidateRelativePath(g.ManifestRoot); err != nil {
+		return fmt.Errorf("manifest_root: %w", err)
 	}
 	if g.Provider == GitProviderLocal && strings.TrimSpace(g.LocalPath) == "" && strings.TrimSpace(g.RepoURL) == "" {
 		return errors.New("local git binding requires local_path or repo_url")
 	}
 	if g.Provider != GitProviderLocal && strings.TrimSpace(g.RepoURL) == "" {
 		return errors.New("git binding repo_url is required")
+	}
+	if err := ValidateHTTPURL(g.RepoURL); err != nil {
+		return fmt.Errorf("repo_url: %w", err)
+	}
+	if err := ValidateHTTPURL(g.PolicyRepoURL); err != nil {
+		return fmt.Errorf("policy_repo_url: %w", err)
 	}
 	return nil
 }
@@ -181,11 +325,24 @@ type ArgoBinding struct {
 	ServerURL       string    `json:"server_url,omitempty" yaml:"server_url,omitempty"`
 	ApplicationName string    `json:"application_name" yaml:"application_name"`
 	AppProject      string    `json:"app_project" yaml:"app_project"`
-	SyncStatus      string    `json:"sync_status" yaml:"sync_status"`     // Synced, OutOfSync, Unknown
+	SyncStatus      string    `json:"sync_status" yaml:"sync_status"`     // Synced, OutOfSync, Pending, Unknown
 	HealthStatus    string    `json:"health_status" yaml:"health_status"` // Healthy, Progressing, Degraded, Unknown
 	LastSyncedRev   string    `json:"last_synced_rev,omitempty" yaml:"last_synced_rev,omitempty"`
 	ArgoUIURL       string    `json:"argo_ui_url,omitempty" yaml:"argo_ui_url,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at" yaml:"updated_at"`
+}
+
+func (a *ArgoBinding) Validate() error {
+	if strings.TrimSpace(a.ClusterID) == "" {
+		return errors.New("argo binding cluster_id is required")
+	}
+	if err := ValidateHTTPURL(a.ServerURL); err != nil {
+		return fmt.Errorf("argo_server_url: %w", err)
+	}
+	if err := ValidateHTTPURL(a.ArgoUIURL); err != nil {
+		return fmt.Errorf("argo_ui_url: %w", err)
+	}
+	return nil
 }
 
 type PolicyMatch struct {
@@ -226,6 +383,9 @@ func (p *GuardrailPolicy) ValidateV1() error {
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("policy name is required")
 	}
+	if p.Priority < 0 {
+		return errors.New("policy priority must be >= 0")
+	}
 	if p.Scope == "" {
 		p.Scope = PolicyScopeCluster
 	}
@@ -240,12 +400,35 @@ func (p *GuardrailPolicy) ValidateV1() error {
 	if p.Scope == PolicyScopeNamespace && strings.TrimSpace(p.Namespace) == "" {
 		return errors.New("namespace-scoped policy requires namespace")
 	}
+	if p.Scope == PolicyScopeLabelSelector && len(p.Match.Labels) == 0 {
+		return errors.New("label-selector policy requires non-empty match.labels")
+	}
 	switch p.Effect {
 	case PolicyEffectDeny, PolicyEffectPropose:
 	case PolicyEffectAutoGit, PolicyEffectRuntimeAllowlist:
 		return fmt.Errorf("effect %q is disabled in OpenCube V1: only 'deny' and 'propose' are permitted", p.Effect)
 	default:
 		return fmt.Errorf("invalid policy effect %q", p.Effect)
+	}
+	if p.Constraints.MaxReplicaDelta < 0 {
+		return errors.New("constraints.max_replica_delta must be >= 0")
+	}
+	if p.Constraints.MaxNamespaces < 0 {
+		return errors.New("constraints.max_namespaces must be >= 0")
+	}
+	if p.Constraints.RequiredReviewers < 0 {
+		return errors.New("constraints.required_reviewers must be >= 0")
+	}
+	if (p.Constraints.AllowedStartUTC != "") != (p.Constraints.AllowedEndUTC != "") {
+		return errors.New("constraints.allowed_start_utc and constraints.allowed_end_utc must both be specified together")
+	}
+	if p.Constraints.AllowedStartUTC != "" {
+		if err := ValidateHHMM(p.Constraints.AllowedStartUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_start_utc: %w", err)
+		}
+		if err := ValidateHHMM(p.Constraints.AllowedEndUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_end_utc: %w", err)
+		}
 	}
 	return nil
 }
@@ -319,6 +502,7 @@ type Proposal struct {
 	Effect            PolicyEffect   `json:"effect" yaml:"effect"`
 	DecisionReason    string         `json:"decision_reason" yaml:"decision_reason"`
 	RequiredReviewers int            `json:"required_reviewers" yaml:"required_reviewers"`
+	Approvals         []string       `json:"approvals,omitempty" yaml:"approvals,omitempty"`
 	Status            ProposalStatus `json:"status" yaml:"status"`
 	GitBranch         string         `json:"git_branch,omitempty" yaml:"git_branch,omitempty"`
 	GitCommitSHA      string         `json:"git_commit_sha,omitempty" yaml:"git_commit_sha,omitempty"`
@@ -334,6 +518,7 @@ type Proposal struct {
 }
 
 type AuditEvent struct {
+	Seq            int64        `json:"seq,omitempty" yaml:"seq,omitempty"`
 	ID             string       `json:"id" yaml:"id"`
 	Timestamp      time.Time    `json:"timestamp" yaml:"timestamp"`
 	ActorID        string       `json:"actor_id" yaml:"actor_id"`

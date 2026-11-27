@@ -101,7 +101,8 @@ export interface Proposal {
   effect: string;
   decision_reason: string;
   required_reviewers: number;
-  status: 'proposed' | 'denied' | 'approved' | 'synced' | 'rejected' | 'failed';
+  approvals?: string[];
+  status: 'proposed' | 'merging' | 'denied' | 'approved' | 'synced' | 'rejected' | 'failed';
   git_branch?: string;
   git_commit_sha?: string;
   pr_number?: number;
@@ -115,6 +116,7 @@ export interface Proposal {
 }
 
 export interface AuditEvent {
+  seq?: number;
   id: string;
   timestamp: string;
   actor_id: string;
@@ -130,6 +132,16 @@ export interface AuditEvent {
   argo_sync_result?: string;
 }
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function apiFetch<T>(path: string, token: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string> | undefined),
@@ -143,7 +155,7 @@ export async function apiFetch<T>(path: string, token: string, init?: RequestIni
   const resp = await fetch(path, { ...init, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    throw new ApiError(resp.status, data.error || `HTTP ${resp.status}`);
   }
   return data as T;
 }

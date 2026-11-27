@@ -21,6 +21,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  ApiError,
   AuditEvent,
   Cluster,
   GuardrailPolicy,
@@ -33,10 +34,24 @@ type TabKey = 'clusters' | 'proposals' | 'policies' | 'audit';
 
 const TOKEN_KEY = 'opencube_v1_token';
 
+function safeHttpUrl(u?: string): string | undefined {
+  if (!u) return undefined;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export default function App() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) || '');
   const [principal, setPrincipal] = useState<{ actor_id: string; name?: string; role: string } | null>(null);
   const [authError, setAuthError] = useState<string>('');
+  const [loginBusy, setLoginBusy] = useState(false);
   const [loginEmail, setLoginEmail] = useState('sre@opencube.io');
   const [loginName, setLoginName] = useState('Platform SRE');
   const [byoToken, setByoToken] = useState('');
@@ -50,52 +65,74 @@ export default function App() {
   const [audits, setAudits] = useState<AuditEvent[]>([]);
   const [activeProposalId, setActiveProposalId] = useState<string>('');
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyProposalId, setBusyProposalId] = useState<string>('');
 
   const [showImport, setShowImport] = useState(false);
   const [showSignalModal, setShowSignalModal] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
   const [manifestModal, setManifestModal] = useState<{ title: string; yaml: string } | null>(null);
 
-  const loadAll = useCallback(async () => {
-    if (!token) return;
-    try {
-      const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
-      const [me, ov, cls, props, pols, auds] = await Promise.all([
-        apiFetch<{ actor_id: string; name?: string; role: string }>('/api/v1/auth/me', token),
-        apiFetch<HubOverview>('/api/v1/overview', token),
-        apiFetch<Cluster[]>('/api/v1/clusters', token),
-        apiFetch<Proposal[]>(`/api/v1/proposals${qs}`, token),
-        apiFetch<GuardrailPolicy[]>(`/api/v1/policies${qs}`, token),
-        apiFetch<AuditEvent[]>(`/api/v1/audit-events${qs}`, token),
-      ]);
-      setPrincipal(me);
-      setOverview(ov);
-      setClusters(cls);
-      setProposals(props);
-      setPolicies(pols);
-      setAudits(auds);
-      if (props.length > 0 && !props.some((p) => p.id === activeProposalId)) {
-        setActiveProposalId(props[0].id);
+  const canMutate = principal?.role === 'admin' || principal?.role === 'operator';
+
+  const loadAll = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!token) return;
+      setRefreshing(true);
+      try {
+        const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
+        const init = signal ? { signal } : undefined;
+        const [me, ov, cls, props, pols, auds] = await Promise.all([
+          apiFetch<{ actor_id: string; name?: string; role: string }>('/api/v1/auth/me', token, init),
+          apiFetch<HubOverview>('/api/v1/overview', token, init),
+          apiFetch<Cluster[]>('/api/v1/clusters', token, init),
+          apiFetch<Proposal[]>(`/api/v1/proposals${qs}`, token, init),
+          apiFetch<GuardrailPolicy[]>(`/api/v1/policies${qs}`, token, init),
+          apiFetch<AuditEvent[]>(`/api/v1/audit-events${qs}`, token, init),
+        ]);
+        if (signal?.aborted) return;
+        setPrincipal(me);
+        setOverview(ov);
+        setClusters(cls);
+        setProposals(props);
+        setPolicies(pols);
+        setAudits(auds);
+        setActiveProposalId((prev) => {
+          if (props.length === 0) return '';
+          return props.some((p) => p.id === prev) ? prev : props[0].id;
+        });
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        if (err instanceof ApiError && err.status === 401) {
+          localStorage.removeItem(TOKEN_KEY);
+          setToken('');
+          setPrincipal(null);
+        } else {
+          const msg = err instanceof Error ? err.message : 'Failed to connect to Hub';
+          setBanner({ kind: 'err', text: msg });
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setRefreshing(false);
+        }
       }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to connect to Hub';
-      if (msg.includes('401') || msg.toLowerCase().includes('token') || msg.toLowerCase().includes('unauth')) {
-        localStorage.removeItem(TOKEN_KEY);
-        setToken('');
-        setPrincipal(null);
-      } else {
-        setBanner({ kind: 'err', text: msg });
-      }
-    }
-  }, [token, selectedClusterId, activeProposalId]);
+    },
+    [token, selectedClusterId]
+  );
 
   useEffect(() => {
-    loadAll();
+    const controller = new AbortController();
+    void loadAll(controller.signal);
+    return () => controller.abort();
   }, [loadAll]);
 
   const handleDevLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginBusy) return;
     setAuthError('');
+    setLoginBusy(true);
     try {
       if (byoToken.trim()) {
         await apiFetch('/api/v1/auth/me', byoToken.trim());
@@ -111,6 +148,8 @@ export default function App() {
       setToken(res.token);
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : 'Login failed');
+    } finally {
+      setLoginBusy(false);
     }
   };
 
@@ -138,22 +177,53 @@ export default function App() {
     [proposals, activeProposalId]
   );
 
+  const kpiMetrics = useMemo(() => {
+    if (!selectedClusterId && overview) {
+      return {
+        clusters: overview.total_clusters,
+        healthyAgents: overview.healthy_agents,
+        syncedClusters: overview.synced_clusters,
+        pendingProposals: overview.pending_proposals,
+        deniedProposals: overview.denied_proposals,
+        auditEvents: overview.total_audit_events,
+      };
+    }
+    return {
+      clusters: visibleClusters.length,
+      healthyAgents: visibleClusters.filter((c) => c.agent_status?.status === 'healthy').length,
+      syncedClusters: visibleClusters.filter((c) => c.argo_binding?.sync_status === 'Synced').length,
+      pendingProposals: proposals.filter((p) => p.status === 'proposed' || p.status === 'merging').length,
+      deniedProposals: proposals.filter((p) => p.status === 'denied').length,
+      auditEvents: audits.length,
+    };
+  }, [selectedClusterId, overview, visibleClusters, proposals, audits]);
+
   const handleProposalDecision = async (proposalId: string, action: 'approve' | 'reject') => {
+    if (busyProposalId) return;
+    setBusyProposalId(proposalId);
     try {
       const updated = await apiFetch<Proposal>(`/api/v1/proposals/${proposalId}/${action}`, token, {
         method: 'POST',
         body: JSON.stringify({}),
       });
-      setBanner({
-        kind: 'ok',
-        text:
-          action === 'approve'
-            ? `Approved ${updated.id}: PR merged via Git Bridge & reconciled via Argo CD (${updated.status})`
-            : `Rejected ${updated.id}: PR closed without cluster mutation`,
-      });
+      const required = Math.max(updated.required_reviewers || 1, 1);
+      const count = updated.approvals?.length ?? 0;
+      let text: string;
+      if (action === 'reject') {
+        text = `Rejected ${updated.id}: PR closed without cluster mutation`;
+      } else if (updated.status === 'proposed') {
+        text = `Recorded approval for ${updated.id} (${count}/${required} approvals — awaiting additional reviewer)`;
+      } else if (updated.status === 'synced') {
+        text = `Approved ${updated.id} (${count}/${required} approvals): PR merged via Git Bridge & verified Synced via Argo CD`;
+      } else {
+        text = `Approved ${updated.id} (${count}/${required} approvals): PR merged via Git Bridge (${updated.status})`;
+      }
+      setBanner({ kind: 'ok', text });
       await loadAll();
     } catch (err: unknown) {
       setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Action failed' });
+    } finally {
+      setBusyProposalId('');
     }
   };
 
@@ -229,9 +299,10 @@ export default function App() {
             </div>
             <button
               type="submit"
-              className="w-full rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold py-2.5 text-sm transition"
+              disabled={loginBusy}
+              className="w-full rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold py-2.5 text-sm transition"
             >
-              Sign in to OpenCube Hub
+              {loginBusy ? 'Signing in...' : 'Sign in to OpenCube Hub'}
             </button>
           </form>
         </div>
@@ -282,7 +353,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            {clusters.length > 0 && (
+            {canMutate && clusters.length > 0 && (
               <button
                 onClick={() => setShowSignalModal(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 px-3 py-1.5 text-xs font-medium transition"
@@ -291,22 +362,30 @@ export default function App() {
                 Simulate Signal
               </button>
             )}
+            {canMutate && (
+              <button
+                onClick={() => setShowImport(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3.5 py-1.5 text-xs font-semibold transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Import Cluster
+              </button>
+            )}
             <button
-              onClick={() => setShowImport(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3.5 py-1.5 text-xs font-semibold transition"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Import Cluster
-            </button>
-            <button
-              onClick={loadAll}
+              onClick={() => void loadAll()}
+              disabled={refreshing}
               title="Refresh state"
-              className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300"
+              className="p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 disabled:opacity-50 text-slate-300"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
             <div className="flex items-center gap-2 pl-2 border-l border-slate-800 text-xs text-slate-300">
               <span className="font-mono text-slate-400">{principal?.actor_id}</span>
+              {principal?.role && (
+                <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                  {principal.role}
+                </span>
+              )}
               <button
                 onClick={handleLogout}
                 title="Sign out"
@@ -335,14 +414,14 @@ export default function App() {
           </div>
         )}
 
-        {/* KPI Summary Strip */}
+        {/* KPI Summary Strip (scoped cleanly to selected cluster or fleet overview) */}
         <section className="grid grid-cols-2 md:grid-cols-6 gap-3">
-          <StatCard label="Managed Clusters" value={overview?.total_clusters ?? 0} icon={<Server className="w-4 h-4 text-cyan-400" />} />
-          <StatCard label="Healthy Agents" value={overview?.healthy_agents ?? 0} icon={<Activity className="w-4 h-4 text-emerald-400" />} />
-          <StatCard label="Argo CD Synced" value={overview?.synced_clusters ?? 0} icon={<GitBranch className="w-4 h-4 text-indigo-400" />} />
-          <StatCard label="Pending PRs" value={overview?.pending_proposals ?? 0} icon={<GitPullRequest className="w-4 h-4 text-amber-400" />} />
-          <StatCard label="Guardrail Denies" value={overview?.denied_proposals ?? 0} icon={<ShieldAlert className="w-4 h-4 text-rose-400" />} />
-          <StatCard label="Audit Events" value={overview?.total_audit_events ?? 0} icon={<ScrollText className="w-4 h-4 text-slate-300" />} />
+          <StatCard label={selectedClusterId ? 'Selected Cluster' : 'Managed Clusters'} value={kpiMetrics.clusters} icon={<Server className="w-4 h-4 text-cyan-400" />} />
+          <StatCard label="Healthy Agents" value={kpiMetrics.healthyAgents} icon={<Activity className="w-4 h-4 text-emerald-400" />} />
+          <StatCard label="Argo CD Synced" value={kpiMetrics.syncedClusters} icon={<GitBranch className="w-4 h-4 text-indigo-400" />} />
+          <StatCard label="Pending PRs" value={kpiMetrics.pendingProposals} icon={<GitPullRequest className="w-4 h-4 text-amber-400" />} />
+          <StatCard label="Guardrail Denies" value={kpiMetrics.deniedProposals} icon={<ShieldAlert className="w-4 h-4 text-rose-400" />} />
+          <StatCard label="Audit Events" value={kpiMetrics.auditEvents} icon={<ScrollText className="w-4 h-4 text-slate-300" />} />
         </section>
 
         {/* Navigation Tabs */}
@@ -363,18 +442,22 @@ export default function App() {
                 <p className="text-xs text-slate-400 max-w-md mx-auto mt-1 mb-5">
                   Adopt existing EKS, GKE, AKS, OpenShift, or RKE2 clusters without replacing your monitoring, IdP, or Argo CD instance.
                 </p>
-                <button
-                  onClick={() => setShowImport(true)}
-                  className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2 text-xs"
-                >
-                  <Plus className="w-4 h-4" />
-                  Import Existing Cluster
-                </button>
+                {canMutate && (
+                  <button
+                    onClick={() => setShowImport(true)}
+                    className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2 text-xs"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Import Existing Cluster
+                  </button>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {visibleClusters.map((c) => {
                   const agentState = c.agent_status?.status || c.status;
+                  const monHref = safeHttpUrl(c.monitoring_url);
+                  const argoHref = safeHttpUrl(c.argo_binding?.argo_ui_url);
                   return (
                     <div key={c.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-5 flex flex-col justify-between gap-4">
                       <div>
@@ -405,7 +488,7 @@ export default function App() {
                           <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-3">
                             <div className="text-slate-400 text-[11px] mb-1">Argo CD Reconciler ({c.argo_binding?.mode})</div>
                             <div className="font-medium text-emerald-300">
-                              {c.argo_binding?.sync_status || 'Synced'} · {c.argo_binding?.health_status || 'Healthy'}
+                              {c.argo_binding?.sync_status || 'Pending'} · {c.argo_binding?.health_status || 'Unknown'}
                             </div>
                             <div className="text-[11px] text-slate-400 truncate font-mono mt-0.5">
                               app: {c.argo_binding?.application_name}
@@ -417,7 +500,7 @@ export default function App() {
                           <div className="mt-3 text-[11px] text-slate-400 flex items-center justify-between bg-slate-950/40 rounded-lg px-3 py-2 border border-slate-800/60">
                             <span>
                               Agent <code className="text-slate-200">{c.agent_status.agent_id}</code> · K8s{' '}
-                              {c.agent_status.k8s_version || 'v1.30'} · {c.agent_status.node_count} nodes
+                              {c.agent_status.k8s_version || 'unknown'} · {c.agent_status.node_count} nodes
                             </span>
                             <span>SA: least-privilege</span>
                           </div>
@@ -426,13 +509,15 @@ export default function App() {
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800/80 text-xs">
                         <div className="flex items-center gap-2">
-                          <button
-                            onClick={() => openManifestModal(c.id, 'agent')}
-                            className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-slate-200"
-                          >
-                            <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-                            Agent YAML
-                          </button>
+                          {canMutate && (
+                            <button
+                              onClick={() => openManifestModal(c.id, 'agent')}
+                              className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-slate-200"
+                            >
+                              <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+                              Agent YAML
+                            </button>
+                          )}
                           <button
                             onClick={() => openManifestModal(c.id, 'argo')}
                             className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-slate-200"
@@ -442,9 +527,9 @@ export default function App() {
                           </button>
                         </div>
                         <div className="flex items-center gap-3">
-                          {c.monitoring_url && (
+                          {monHref && (
                             <a
-                              href={c.monitoring_url}
+                              href={monHref}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-flex items-center gap-1 text-cyan-400 hover:text-cyan-300"
@@ -452,9 +537,9 @@ export default function App() {
                               Observability <ExternalLink className="w-3 h-3" />
                             </a>
                           )}
-                          {c.argo_binding?.argo_ui_url && (
+                          {argoHref && (
                             <a
-                              href={c.argo_binding.argo_ui_url}
+                              href={argoHref}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
@@ -481,115 +566,150 @@ export default function App() {
                   No remediation proposals yet. Emit or ingest a Kubernetes/Prometheus signal to trigger the deterministic rules & Guardrails pipeline.
                 </div>
               ) : (
-                proposals.map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => setActiveProposalId(p.id)}
-                    className={`w-full text-left rounded-xl border p-4 transition ${
-                      selectedProposal?.id === p.id
-                        ? 'bg-slate-900 border-cyan-500/60 shadow-lg shadow-cyan-950/30'
-                        : 'bg-slate-900/50 border-slate-800 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <span className="font-mono text-[11px] text-slate-400">
-                        {p.id} · {clusterNameMap[p.cluster_id] || p.cluster_id}
-                      </span>
-                      <ProposalStatusPill status={p.status} />
-                    </div>
-                    <div className="text-sm font-medium text-white line-clamp-1">{p.title}</div>
-                    <div className="flex items-center gap-2 mt-2 text-[11px] text-slate-400">
-                      <SeverityPill severity={p.severity} />
-                      <span>
-                        {p.namespace}/{p.resource_name}
-                      </span>
-                      <span>·</span>
-                      <span className="font-mono">{p.rule_id}</span>
-                    </div>
-                  </button>
-                ))
+                proposals.map((p) => {
+                  const reqRev = Math.max(p.required_reviewers || 1, 1);
+                  const appCount = p.approvals?.length ?? 0;
+                  return (
+                    <button
+                      key={p.id}
+                      onClick={() => setActiveProposalId(p.id)}
+                      className={`w-full text-left rounded-xl border p-4 transition ${
+                        selectedProposal?.id === p.id
+                          ? 'bg-slate-900 border-cyan-500/60 shadow-lg shadow-cyan-950/30'
+                          : 'bg-slate-900/50 border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {p.id} · {clusterNameMap[p.cluster_id] || p.cluster_id}
+                        </span>
+                        <ProposalStatusPill status={p.status} />
+                      </div>
+                      <div className="text-sm font-medium text-white line-clamp-1">{p.title}</div>
+                      <div className="flex items-center gap-2 mt-2 text-[11px] text-slate-400">
+                        <SeverityPill severity={p.severity} />
+                        <span>
+                          {p.namespace}/{p.resource_name}
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono">
+                          {appCount}/{reqRev} approvals
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })
               )}
             </div>
 
             <div className="lg:col-span-7">
               {selectedProposal ? (
-                <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-6 space-y-5">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div>
-                      <div className="flex items-center gap-2 mb-1">
-                        <ProposalStatusPill status={selectedProposal.status} />
-                        <SeverityPill severity={selectedProposal.severity} />
-                        <span className="text-xs font-mono text-slate-400">{selectedProposal.id}</span>
-                      </div>
-                      <h3 className="text-lg font-semibold text-white">{selectedProposal.title}</h3>
-                      <p className="text-xs text-slate-300 mt-1">{selectedProposal.rationale}</p>
-                    </div>
+                (() => {
+                  const reqRev = Math.max(selectedProposal.required_reviewers || 1, 1);
+                  const approvals = selectedProposal.approvals ?? [];
+                  const alreadyApproved = principal ? approvals.includes(principal.actor_id) : false;
+                  const isBusy = busyProposalId === selectedProposal.id;
+                  const prHref = safeHttpUrl(selectedProposal.pr_url);
+                  const argoUiHref = safeHttpUrl(selectedProposal.argo_ui_url);
+                  const monUiHref = safeHttpUrl(selectedProposal.monitoring_url);
 
-                    {selectedProposal.status === 'proposed' && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleProposalDecision(selectedProposal.id, 'approve')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 py-2 text-xs transition"
-                        >
-                          <CheckCircle2 className="w-4 h-4" />
-                          Approve & Merge PR
-                        </button>
-                        <button
-                          onClick={() => handleProposalDecision(selectedProposal.id, 'reject')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-medium px-3 py-2 text-xs transition"
-                        >
-                          <XCircle className="w-4 h-4" />
-                          Reject
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                  return (
+                    <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-6 space-y-5">
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div>
+                          <div className="flex items-center gap-2 mb-1">
+                            <ProposalStatusPill status={selectedProposal.status} />
+                            <SeverityPill severity={selectedProposal.severity} />
+                            <span className="text-xs font-mono text-slate-400">{selectedProposal.id}</span>
+                          </div>
+                          <h3 className="text-lg font-semibold text-white">{selectedProposal.title}</h3>
+                          <p className="text-xs text-slate-300 mt-1">{selectedProposal.rationale}</p>
+                        </div>
 
-                  {/* Guardrail Evaluation Trace */}
-                  <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-4 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-200 flex items-center gap-1.5">
-                        <Shield className="w-4 h-4 text-cyan-400" />
-                        Guardrails Evaluation: <code className="text-cyan-300">{selectedProposal.policy_name}</code>
-                      </span>
-                      <span className="text-slate-400">
-                        Required Reviewers: <strong className="text-white">{selectedProposal.required_reviewers}</strong>
-                      </span>
-                    </div>
-                    <p className="text-slate-300">{selectedProposal.decision_reason}</p>
-                    {selectedProposal.argo_sync_result && (
-                      <div className="text-[11px] text-indigo-300 pt-1 border-t border-slate-800/80">
-                        GitOps / Argo Status: {selectedProposal.argo_sync_result}
+                        {canMutate && selectedProposal.status === 'proposed' && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={() => handleProposalDecision(selectedProposal.id, 'approve')}
+                              disabled={isBusy || alreadyApproved}
+                              title={alreadyApproved ? 'You have already approved this proposal' : undefined}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold px-3.5 py-2 text-xs transition"
+                            >
+                              <CheckCircle2 className="w-4 h-4" />
+                              {isBusy
+                                ? 'Submitting...'
+                                : alreadyApproved
+                                ? `Approved (${approvals.length}/${reqRev})`
+                                : approvals.length + 1 >= reqRev
+                                ? 'Approve & Merge PR'
+                                : `Approve (${approvals.length}/${reqRev})`}
+                            </button>
+                            <button
+                              onClick={() => handleProposalDecision(selectedProposal.id, 'reject')}
+                              disabled={isBusy}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-rose-500/40 text-rose-300 font-medium px-3 py-2 text-xs transition"
+                            >
+                              <XCircle className="w-4 h-4" />
+                              Reject
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px]">
-                      {selectedProposal.pr_url && (
-                        <a href={selectedProposal.pr_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-cyan-400 hover:underline">
-                          Pull Request #{selectedProposal.pr_number} ({selectedProposal.git_branch}) <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {selectedProposal.argo_ui_url && (
-                        <a href={selectedProposal.argo_ui_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-indigo-400 hover:underline">
-                          Argo CD Application <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {selectedProposal.monitoring_url && (
-                        <a href={selectedProposal.monitoring_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-amber-400 hover:underline">
-                          Workload Metrics Deep-Link <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                    </div>
-                  </div>
 
-                  {/* Unified YAML Diff */}
-                  <div>
-                    <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
-                      <span className="font-mono">{selectedProposal.file_path}</span>
-                      <span>No direct kubectl apply — reconciled strictly via Git + Argo CD</span>
+                      {/* Guardrail Evaluation Trace */}
+                      <div className="rounded-lg bg-slate-950/80 border border-slate-800 p-4 space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                            <Shield className="w-4 h-4 text-cyan-400" />
+                            Guardrails Evaluation: <code className="text-cyan-300">{selectedProposal.policy_name}</code>
+                          </span>
+                          <span className="text-slate-400">
+                            Approvals:{' '}
+                            <strong className="text-white">
+                              {approvals.length}/{reqRev}
+                            </strong>
+                          </span>
+                        </div>
+                        <p className="text-slate-300">{selectedProposal.decision_reason}</p>
+                        {approvals.length > 0 && (
+                          <div className="text-[11px] text-emerald-300">
+                            Approved by: <span className="font-mono">{approvals.join(', ')}</span>
+                          </div>
+                        )}
+                        {selectedProposal.argo_sync_result && (
+                          <div className="text-[11px] text-indigo-300 pt-1 border-t border-slate-800/80">
+                            GitOps / Argo Status: {selectedProposal.argo_sync_result}
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px]">
+                          {prHref && (
+                            <a href={prHref} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-cyan-400 hover:underline">
+                              Pull Request #{selectedProposal.pr_number} ({selectedProposal.git_branch}) <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          {argoUiHref && (
+                            <a href={argoUiHref} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-indigo-400 hover:underline">
+                              Argo CD Application <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          {monUiHref && (
+                            <a href={monUiHref} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-amber-400 hover:underline">
+                              Workload Metrics Deep-Link <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Unified YAML Diff */}
+                      <div>
+                        <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
+                          <span className="font-mono">{selectedProposal.file_path}</span>
+                          <span>No direct kubectl apply — reconciled strictly via Git + Argo CD</span>
+                        </div>
+                        <DiffViewer diff={selectedProposal.unified_diff} />
+                      </div>
                     </div>
-                    <DiffViewer diff={selectedProposal.unified_diff} />
-                  </div>
-                </div>
+                  );
+                })()
               ) : (
                 <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-12 text-center text-xs text-slate-500">
                   Select a proposal on the left to inspect its Guardrails trace and GitOps YAML diff.
@@ -609,13 +729,15 @@ export default function App() {
                   V1 enforces <code className="text-cyan-300">propose</code> and <code className="text-rose-300">deny</code> only. System namespaces (<code className="text-slate-300">kube-system</code>, <code className="text-slate-300">argocd</code>, <code className="text-slate-300">opencube-system</code>) are protected by default.
                 </p>
               </div>
-              <button
-                onClick={() => setShowPolicyModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-3.5 py-2 text-xs"
-              >
-                <Plus className="w-4 h-4" />
-                Add Guardrail Policy
-              </button>
+              {canMutate && (
+                <button
+                  onClick={() => setShowPolicyModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-3.5 py-2 text-xs"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add Guardrail Policy
+                </button>
+              )}
             </div>
 
             <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/70">
@@ -714,7 +836,7 @@ export default function App() {
       </main>
 
       {/* MODALS */}
-      {showImport && (
+      {showImport && canMutate && (
         <ImportClusterModal
           token={token}
           onClose={() => setShowImport(false)}
@@ -727,7 +849,7 @@ export default function App() {
         />
       )}
 
-      {showSignalModal && clusters.length > 0 && (
+      {showSignalModal && canMutate && clusters.length > 0 && (
         <EmitSignalModal
           token={token}
           clusters={clusters}
@@ -751,7 +873,7 @@ export default function App() {
         />
       )}
 
-      {showPolicyModal && (
+      {showPolicyModal && canMutate && (
         <CreatePolicyModal
           token={token}
           clusters={clusters}
@@ -846,6 +968,7 @@ function StatusBadge({ status }: { status: string }) {
 function ProposalStatusPill({ status }: { status: Proposal['status'] }) {
   const styles: Record<Proposal['status'], string> = {
     proposed: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    merging: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
     approved: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
     synced: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
     denied: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
@@ -908,10 +1031,13 @@ function ImportClusterModal({
   const [argoUIURL, setArgoUIURL] = useState('https://argocd.acme.internal/applications/eks-prod-eu-workloads');
   const [monitoringURL, setMonitoringURL] = useState('https://grafana.acme.internal/d/k8s-workloads');
   const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErr('');
+    setSubmitting(true);
     try {
       const res = await apiFetch<{ cluster: Cluster; agent_manifest_yaml: string }>('/api/v1/clusters', token, {
         method: 'POST',
@@ -933,6 +1059,8 @@ function ImportClusterModal({
       );
     } catch (ex: unknown) {
       setErr(ex instanceof Error ? ex.message : 'Import failed');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1015,8 +1143,12 @@ function ImportClusterModal({
           <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-xs text-slate-300 hover:bg-slate-800">
             Cancel
           </button>
-          <button type="submit" className="rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2 text-xs">
-            Import & Attach Propose-Only Guardrail
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold px-4 py-2 text-xs"
+          >
+            {submitting ? 'Importing...' : 'Import & Attach Propose-Only Guardrail'}
           </button>
         </div>
       </form>
@@ -1044,10 +1176,13 @@ function EmitSignalModal({
   const [resourceName, setResourceName] = useState('checkout-api');
   const [message, setMessage] = useState('Container checkout-api terminated with exit code 137 (OOMKilled)');
   const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErr('');
+    setSubmitting(true);
     try {
       const res = await apiFetch<{ proposal: Proposal | null }>('/api/v1/signals', token, {
         method: 'POST',
@@ -1064,6 +1199,8 @@ function EmitSignalModal({
       onEmitted(res.proposal);
     } catch (ex: unknown) {
       setErr(ex instanceof Error ? ex.message : 'Failed to emit signal');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1125,8 +1262,12 @@ function EmitSignalModal({
           <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-slate-300 hover:bg-slate-800">
             Cancel
           </button>
-          <button type="submit" className="rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold px-4 py-2">
-            Evaluate Rules & Guardrails
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold px-4 py-2"
+          >
+            {submitting ? 'Evaluating...' : 'Evaluate Rules & Guardrails'}
           </button>
         </div>
       </form>
@@ -1154,10 +1295,13 @@ function CreatePolicyModal({
   const [maxReplicaDelta, setMaxReplicaDelta] = useState(2);
   const [requiredReviewers, setRequiredReviewers] = useState(2);
   const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErr('');
+    setSubmitting(true);
     try {
       await apiFetch('/api/v1/policies', token, {
         method: 'POST',
@@ -1178,6 +1322,8 @@ function CreatePolicyModal({
       onCreated(name);
     } catch (ex: unknown) {
       setErr(ex instanceof Error ? ex.message : 'Failed to create policy');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1254,8 +1400,12 @@ function CreatePolicyModal({
           <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-slate-300 hover:bg-slate-800">
             Cancel
           </button>
-          <button type="submit" className="rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2">
-            Apply Policy
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold px-4 py-2"
+          >
+            {submitting ? 'Applying...' : 'Apply Policy'}
           </button>
         </div>
       </form>

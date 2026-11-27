@@ -57,21 +57,23 @@ func main() {
 	}
 }
 
-func configFilePath() string {
+func configFilePath() (string, error) {
 	if custom := os.Getenv("OPENCUBE_CONFIG"); custom != "" {
-		return custom
+		return custom, nil
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		dir = os.TempDir()
+		return "", fmt.Errorf("resolve user config directory: %w", err)
 	}
-	return filepath.Join(dir, "opencube", "config.json")
+	return filepath.Join(dir, "opencube", "config.json"), nil
 }
 
 func loadConfig() cliConfig {
 	var cfg cliConfig
-	if raw, err := os.ReadFile(configFilePath()); err == nil {
-		_ = json.Unmarshal(raw, &cfg)
+	if p, err := configFilePath(); err == nil {
+		if raw, err := os.ReadFile(p); err == nil {
+			_ = json.Unmarshal(raw, &cfg)
+		}
 	}
 	if v := os.Getenv("OPENCUBE_HUB_URL"); v != "" {
 		cfg.HubURL = v
@@ -92,7 +94,10 @@ func loadConfig() cliConfig {
 }
 
 func saveConfig(cfg cliConfig) error {
-	p := configFilePath()
+	p, err := configFilePath()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
@@ -160,14 +165,18 @@ func newLoginCmd() *cobra.Command {
 		Short: "Authenticate with OpenCube Hub and save session credentials",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cfg := loadConfig()
-			if flagToken != "" {
-				// BYO corporate OIDC token passed directly
+			directToken := flagToken
+			if directToken == "" {
+				directToken = os.Getenv("OPENCUBE_TOKEN")
+			}
+			if directToken != "" {
+				// BYO corporate OIDC token passed via --token or OPENCUBE_TOKEN
 				var me map[string]any
 				if err := apiCall(http.MethodGet, "/api/v1/auth/me", nil, &me); err != nil {
 					return err
 				}
 				actor, _ := me["actor_id"].(string)
-				if err := saveConfig(cliConfig{HubURL: cfg.HubURL, Token: flagToken, Actor: actor}); err != nil {
+				if err := saveConfig(cliConfig{HubURL: cfg.HubURL, Token: directToken, Actor: actor}); err != nil {
 					return err
 				}
 				if flagJSON {
@@ -324,7 +333,38 @@ func newClusterCmd() *cobra.Command {
 			if err := apiCall(http.MethodGet, "/api/v1/clusters/"+url.PathEscape(args[0]), nil, &cls); err != nil {
 				return err
 			}
-			return printJSON(cls)
+			if flagJSON {
+				return printJSON(cls)
+			}
+			fmt.Printf("Cluster:      %s (%s)\n", cls.Name, cls.ID)
+			fmt.Printf("Distribution: %s | Environment: %s | Status: %s\n", cls.Distribution, cls.Environment, cls.Status)
+			if cls.AgentStatus != nil {
+				fmt.Printf("Agent:        %s (status=%s, k8s=%s, nodes=%d)\n", cls.AgentStatus.AgentID, cls.AgentStatus.Status, cls.AgentStatus.K8sVersion, cls.AgentStatus.NodeCount)
+			}
+			if cls.GitBinding != nil {
+				fmt.Printf("Git Binding:  %s (%s) %s@%s (root=%s)\n", cls.GitBinding.Provider, cls.GitBinding.Topology, cls.GitBinding.RepoURL, cls.GitBinding.BaseBranch, cls.GitBinding.ManifestRoot)
+			}
+			if cls.ArgoBinding != nil {
+				fmt.Printf("Argo CD:      %s app=%s (%s/%s)\n", cls.ArgoBinding.Mode, cls.ArgoBinding.ApplicationName, cls.ArgoBinding.SyncStatus, cls.ArgoBinding.HealthStatus)
+			}
+			return nil
+		},
+	}
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete <id-or-name>",
+		Short: "Remove a cluster from the Hub registry",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res map[string]any
+			if err := apiCall(http.MethodDelete, "/api/v1/clusters/"+url.PathEscape(args[0]), nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Printf("Deleted cluster %v\n", res["deleted"])
+			return nil
 		},
 	}
 
@@ -349,7 +389,7 @@ func newClusterCmd() *cobra.Command {
 		},
 	}
 
-	clusterCmd.AddCommand(importCmd, listCmd, getCmd, manifestCmd)
+	clusterCmd.AddCommand(importCmd, listCmd, getCmd, deleteCmd, manifestCmd)
 	return clusterCmd
 }
 
@@ -384,18 +424,22 @@ func newPolicyCmd() *cobra.Command {
 				}
 				var pol domain.GuardrailPolicy
 				var crd struct {
+					Kind     string `yaml:"kind" json:"kind"`
 					Metadata struct {
 						Name      string `yaml:"name" json:"name"`
 						Namespace string `yaml:"namespace" json:"namespace"`
 					} `yaml:"metadata" json:"metadata"`
 					Spec *domain.GuardrailPolicy `yaml:"spec" json:"spec"`
 				}
-				if err := node.Decode(&crd); err == nil && crd.Spec != nil && crd.Spec.Effect != "" {
+				if err := node.Decode(&crd); err == nil && (crd.Kind == "GuardrailPolicy" || crd.Spec != nil) {
+					if crd.Spec == nil {
+						return fmt.Errorf("GuardrailPolicy CRD document %q is missing spec", crd.Metadata.Name)
+					}
 					pol = *crd.Spec
 					if pol.Name == "" {
 						pol.Name = crd.Metadata.Name
 					}
-					if pol.Namespace == "" && crd.Metadata.Namespace != "" {
+					if pol.Scope == domain.PolicyScopeNamespace && pol.Namespace == "" && crd.Metadata.Namespace != "" {
 						pol.Namespace = crd.Metadata.Namespace
 					}
 				} else if err := node.Decode(&pol); err != nil {
@@ -459,12 +503,50 @@ func newPolicyCmd() *cobra.Command {
 			if err := apiCall(http.MethodGet, "/api/v1/policies/"+url.PathEscape(args[0]), nil, &p); err != nil {
 				return err
 			}
-			return printJSON(p)
+			if flagJSON {
+				return printJSON(p)
+			}
+			fmt.Printf("Policy:      %s (%s)\n", p.Name, p.ID)
+			if p.Description != "" {
+				fmt.Printf("Description: %s\n", p.Description)
+			}
+			fmt.Printf("Scope:       %s | Cluster: %s | Namespace: %s\n", p.Scope, valueOrDash(p.ClusterID), valueOrDash(p.Namespace))
+			fmt.Printf("Effect:      %s | Priority: %d\n", p.Effect, p.Priority)
+			fmt.Printf("Constraints: max_replica_delta=%d max_namespaces=%d required_reviewers=%d\n",
+				p.Constraints.MaxReplicaDelta, p.Constraints.MaxNamespaces, p.Constraints.RequiredReviewers)
+			if p.Constraints.AllowedStartUTC != "" && p.Constraints.AllowedEndUTC != "" {
+				fmt.Printf("Window UTC:  %s - %s\n", p.Constraints.AllowedStartUTC, p.Constraints.AllowedEndUTC)
+			}
+			return nil
 		},
 	}
 
-	polCmd.AddCommand(applyCmd, listCmd, getCmd)
+	deleteCmd := &cobra.Command{
+		Use:   "delete <id-or-name>",
+		Short: "Delete a GuardrailPolicy",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res map[string]any
+			if err := apiCall(http.MethodDelete, "/api/v1/policies/"+url.PathEscape(args[0]), nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Printf("Deleted policy %v\n", res["deleted"])
+			return nil
+		},
+	}
+
+	polCmd.AddCommand(applyCmd, listCmd, getCmd, deleteCmd)
 	return polCmd
+}
+
+func valueOrDash(v string) string {
+	if v == "" {
+		return "-"
+	}
+	return v
 }
 
 func newAgentCmd() *cobra.Command {
@@ -608,19 +690,24 @@ func newProposalCmd() *cobra.Command {
 				return printJSON(list)
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tCLUSTER\tWORKLOAD\tACTION\tEFFECT\tSTATUS\tPR")
+			fmt.Fprintln(tw, "ID\tCLUSTER\tWORKLOAD\tACTION\tEFFECT\tSTATUS\tAPPROVALS\tPR")
 			for _, p := range list {
 				pr := p.PRURL
 				if pr == "" {
 					pr = "-"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\n", p.ID, p.ClusterID, p.Namespace, p.ResourceName, p.Action, p.Effect, p.Status, pr)
+				req := p.RequiredReviewers
+				if req < 1 {
+					req = 1
+				}
+				approvals := fmt.Sprintf("%d/%d", len(p.Approvals), req)
+				fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ClusterID, p.Namespace, p.ResourceName, p.Action, p.Effect, p.Status, approvals, pr)
 			}
 			return tw.Flush()
 		},
 	}
 	listCmd.Flags().StringVar(&clusterID, "cluster-id", "", "Filter by cluster ID")
-	listCmd.Flags().StringVar(&status, "status", "", "Filter by status (proposed, denied, synced, rejected)")
+	listCmd.Flags().StringVar(&status, "status", "", "Filter by status (proposed, denied, approved, synced, rejected)")
 
 	showCmd := &cobra.Command{
 		Use:   "show <proposal-id>",
@@ -634,10 +721,19 @@ func newProposalCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(p)
 			}
+			req := p.RequiredReviewers
+			if req < 1 {
+				req = 1
+			}
 			fmt.Printf("Proposal:   %s (%s)\n", p.ID, p.Status)
 			fmt.Printf("Title:      %s\n", p.Title)
 			fmt.Printf("Cluster:    %s | Workload: %s/%s (%s)\n", p.ClusterID, p.Namespace, p.ResourceName, p.ResourceKind)
 			fmt.Printf("Guardrail:  %s (%s) -> %s (%s)\n", p.PolicyName, p.PolicyID, p.Effect, p.DecisionReason)
+			if len(p.Approvals) > 0 {
+				fmt.Printf("Approvals:  %d/%d (%s)\n", len(p.Approvals), req, strings.Join(p.Approvals, ", "))
+			} else {
+				fmt.Printf("Approvals:  0/%d\n", req)
+			}
 			if p.PRURL != "" {
 				fmt.Printf("Pull Req:   %s (branch: %s)\n", p.PRURL, p.GitBranch)
 			}
@@ -651,7 +747,7 @@ func newProposalCmd() *cobra.Command {
 
 	approveCmd := &cobra.Command{
 		Use:   "approve <proposal-id>",
-		Short: "Approve a proposed PR (merges via Git Bridge and tracks Argo CD reconcile)",
+		Short: "Approve a proposed PR (merges via Git Bridge once required reviewers approve)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			var p domain.Proposal
@@ -661,7 +757,15 @@ func newProposalCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(p)
 			}
-			fmt.Printf("Approved %s -> status=%s commit=%s\n%s\n", p.ID, p.Status, p.GitCommitSHA, p.ArgoSyncResult)
+			req := p.RequiredReviewers
+			if req < 1 {
+				req = 1
+			}
+			if p.Status == domain.ProposalStatusProposed {
+				fmt.Printf("Recorded approval for %s (%d/%d approvals; awaiting additional reviewer)\n", p.ID, len(p.Approvals), req)
+				return nil
+			}
+			fmt.Printf("Approved %s (%d/%d approvals) -> status=%s commit=%s\n%s\n", p.ID, len(p.Approvals), req, p.Status, p.GitCommitSHA, p.ArgoSyncResult)
 			return nil
 		},
 	}

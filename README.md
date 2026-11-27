@@ -33,7 +33,7 @@ This compiles:
 ### 2. Start OpenCube Hub
 
 ```bash
-./bin/opencube-hub --listen=127.0.0.1:8080 --hub-mode=multi
+./bin/opencube-hub --listen=127.0.0.1:8080 --hub-mode=multi --enable-dev-oidc=true
 ```
 
 Open `http://127.0.0.1:8080` in your browser, or use the CLI:

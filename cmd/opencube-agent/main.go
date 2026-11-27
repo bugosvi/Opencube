@@ -21,6 +21,7 @@ func main() {
 	promURL := flag.String("prometheus-url", os.Getenv("OPENCUBE_PROMETHEUS_URL"), "Optional Prometheus server URL")
 	monURL := flag.String("monitoring-url", os.Getenv("OPENCUBE_MONITORING_URL"), "Optional Grafana/monitoring deep-link URL")
 	interval := flag.Duration("interval", 15*time.Second, "Observation & heartbeat poll interval")
+	insecureSkipTLS := flag.Bool("insecure-skip-tls-verify", envOr("OPENCUBE_INSECURE_SKIP_TLS_VERIFY", "false") == "true", "Skip TLS certificate verification (unsafe; dev/testing only)")
 	once := flag.Bool("once", false, "Run one observation & heartbeat cycle and exit")
 	flag.Parse()
 
@@ -29,14 +30,15 @@ func main() {
 	}
 
 	rt := agent.NewRuntime(agent.Config{
-		HubURL:        *hubURL,
-		ClusterID:     *clusterID,
-		AgentToken:    *agentToken,
-		Version:       hub.Version,
-		KubeAPIURL:    *kubeAPIURL,
-		PrometheusURL: *promURL,
-		MonitoringURL: *monURL,
-		PollInterval:  *interval,
+		HubURL:                *hubURL,
+		ClusterID:             *clusterID,
+		AgentToken:            *agentToken,
+		Version:               hub.Version,
+		KubeAPIURL:            *kubeAPIURL,
+		PrometheusURL:         *promURL,
+		MonitoringURL:         *monURL,
+		PollInterval:          *interval,
+		InsecureSkipTLSVerify: *insecureSkipTLS,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

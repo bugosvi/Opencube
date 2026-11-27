@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/bugosvi/Opencube/internal/domain"
@@ -13,7 +14,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("resource not found")
+const AgentStaleThreshold = 60 * time.Second
+
+var (
+	ErrNotFound             = errors.New("resource not found")
+	ErrSingleClusterLimit   = errors.New("hub is running in single-cluster mode and already manages a cluster")
+	ErrInvalidProposalState = errors.New("proposal is not in proposed state")
+	ErrDuplicateApproval    = errors.New("operator has already approved this proposal")
+)
 
 type Store struct {
 	db *sql.DB
@@ -45,6 +53,7 @@ func (s *Store) migrate() error {
 	schema := `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS clusters (
 	id TEXT PRIMARY KEY,
@@ -176,6 +185,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 	effect TEXT NOT NULL,
 	decision_reason TEXT NOT NULL,
 	required_reviewers INTEGER NOT NULL DEFAULT 1,
+	approvals_json TEXT NOT NULL DEFAULT '[]',
 	status TEXT NOT NULL,
 	git_branch TEXT NOT NULL DEFAULT '',
 	git_commit_sha TEXT NOT NULL DEFAULT '',
@@ -222,6 +232,12 @@ END;
 	_, err := s.db.Exec(schema)
 	if err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	// Idempotent column migration for existing V1 databases created prior to multi-approver support.
+	if _, alterErr := s.db.Exec(`ALTER TABLE proposals ADD COLUMN approvals_json TEXT NOT NULL DEFAULT '[]'`); alterErr != nil {
+		if !strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
+			return fmt.Errorf("migrate proposals.approvals_json: %w", alterErr)
+		}
 	}
 	return nil
 }
@@ -273,8 +289,155 @@ func (s *Store) UpdateClusterStatus(ctx context.Context, clusterID, status strin
 	return nil
 }
 
+func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *domain.Cluster, gb *domain.GitBinding, ab *domain.ArgoBinding, defPol *domain.GuardrailPolicy) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if singleClusterMode {
+		var cnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&cnt); err != nil {
+			return err
+		}
+		if cnt >= 1 {
+			return ErrSingleClusterLimit
+		}
+	}
+
+	now := time.Now().UTC()
+	if c.ID == "" {
+		c.ID = NewID("cls")
+	}
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = now
+	}
+	c.UpdatedAt = now
+	if c.Status == "" {
+		c.Status = "pending-agent"
+	}
+	labelsJSON, err := json.Marshal(c.Labels)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO clusters (id, name, distribution, environment, api_server_url, labels_json, onboarding_path, monitoring_url, prometheus_url, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.MonitoringURL, c.PrometheusURL, c.Status, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt)); err != nil {
+		return err
+	}
+
+	if gb != nil {
+		if gb.ID == "" {
+			gb.ID = NewID("git")
+		}
+		gb.ClusterID = c.ID
+		if gb.CreatedAt.IsZero() {
+			gb.CreatedAt = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO git_bindings (id, cluster_id, provider, topology, repo_url, repo_owner, repo_name, local_path, base_branch, manifest_root, policy_repo_url, app_identity, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(cluster_id) DO UPDATE SET
+				provider = excluded.provider,
+				topology = excluded.topology,
+				repo_url = excluded.repo_url,
+				repo_owner = excluded.repo_owner,
+				repo_name = excluded.repo_name,
+				local_path = excluded.local_path,
+				base_branch = excluded.base_branch,
+				manifest_root = excluded.manifest_root,
+				policy_repo_url = excluded.policy_repo_url,
+				app_identity = excluded.app_identity
+		`, gb.ID, gb.ClusterID, string(gb.Provider), string(gb.Topology), gb.RepoURL, gb.RepoOwner, gb.RepoName, gb.LocalPath, gb.BaseBranch, gb.ManifestRoot, gb.PolicyRepoURL, gb.AppIdentity, fmtTime(gb.CreatedAt)); err != nil {
+			return err
+		}
+	}
+
+	if ab != nil {
+		if ab.ID == "" {
+			ab.ID = NewID("argo")
+		}
+		ab.ClusterID = c.ID
+		ab.UpdatedAt = now
+		if ab.SyncStatus == "" {
+			ab.SyncStatus = "Pending"
+		}
+		if ab.HealthStatus == "" {
+			ab.HealthStatus = "Unknown"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO argo_bindings (id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(cluster_id) DO UPDATE SET
+				mode = excluded.mode,
+				server_url = excluded.server_url,
+				application_name = excluded.application_name,
+				app_project = excluded.app_project,
+				sync_status = excluded.sync_status,
+				health_status = excluded.health_status,
+				last_synced_rev = excluded.last_synced_rev,
+				argo_ui_url = excluded.argo_ui_url,
+				updated_at = excluded.updated_at
+		`, ab.ID, ab.ClusterID, ab.Mode, ab.ServerURL, ab.ApplicationName, ab.AppProject, ab.SyncStatus, ab.HealthStatus, ab.LastSyncedRev, ab.ArgoUIURL, fmtTime(ab.UpdatedAt)); err != nil {
+			return err
+		}
+	}
+
+	if defPol != nil {
+		if defPol.ID == "" {
+			defPol.ID = NewID("pol")
+		}
+		defPol.ClusterID = c.ID
+		if defPol.CreatedAt.IsZero() {
+			defPol.CreatedAt = now
+		}
+		defPol.UpdatedAt = now
+		if defPol.Priority == 0 {
+			defPol.Priority = 100
+		}
+		matchJSON, err := json.Marshal(defPol.Match)
+		if err != nil {
+			return err
+		}
+		constraintsJSON, err := json.Marshal(defPol.Constraints)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO policies (id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(name) DO UPDATE SET
+				description = excluded.description,
+				scope = excluded.scope,
+				cluster_id = excluded.cluster_id,
+				namespace = excluded.namespace,
+				priority = excluded.priority,
+				match_json = excluded.match_json,
+				effect = excluded.effect,
+				constraints_json = excluded.constraints_json,
+				escalation = excluded.escalation,
+				updated_at = excluded.updated_at
+		`, defPol.ID, defPol.Name, defPol.Description, string(defPol.Scope), defPol.ClusterID, defPol.Namespace, defPol.Priority, string(matchJSON), string(defPol.Effect), string(constraintsJSON), defPol.Escalation, fmtTime(defPol.CreatedAt), fmtTime(defPol.UpdatedAt)); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
 func (s *Store) DeleteCluster(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM clusters WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE cluster_id = ?`, id); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM clusters WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -282,7 +445,7 @@ func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) GetCluster(ctx context.Context, idOrName string) (*domain.Cluster, error) {
@@ -427,10 +590,10 @@ func (s *Store) UpsertArgoBinding(ctx context.Context, ab *domain.ArgoBinding) e
 	}
 	ab.UpdatedAt = time.Now().UTC()
 	if ab.SyncStatus == "" {
-		ab.SyncStatus = "Synced"
+		ab.SyncStatus = "Pending"
 	}
 	if ab.HealthStatus == "" {
-		ab.HealthStatus = "Healthy"
+		ab.HealthStatus = "Unknown"
 	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO argo_bindings (id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at)
@@ -631,6 +794,12 @@ func (s *Store) UpsertAgentStatus(ctx context.Context, as *domain.AgentStatus) e
 	return s.UpdateClusterStatus(ctx, as.ClusterID, as.Status)
 }
 
+func applyAgentStaleness(as *domain.AgentStatus, now time.Time) {
+	if as.Status == "healthy" && (as.LastHeartbeatAt.IsZero() || now.Sub(as.LastHeartbeatAt) > AgentStaleThreshold) {
+		as.Status = "stale"
+	}
+}
+
 func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.AgentStatus, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT cluster_id, agent_id, version, service_account, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at
@@ -646,6 +815,7 @@ func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.A
 	}
 	_ = json.Unmarshal([]byte(watchedJSON), &as.WatchedSignals)
 	as.LastHeartbeatAt = parseTime(hb)
+	applyAgentStaleness(&as, time.Now().UTC())
 	return &as, nil
 }
 
@@ -658,6 +828,7 @@ func (s *Store) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, er
 		return nil, err
 	}
 	defer rows.Close()
+	now := time.Now().UTC()
 	var out []domain.AgentStatus
 	for rows.Next() {
 		var as domain.AgentStatus
@@ -667,6 +838,7 @@ func (s *Store) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, er
 		}
 		_ = json.Unmarshal([]byte(watchedJSON), &as.WatchedSignals)
 		as.LastHeartbeatAt = parseTime(hb)
+		applyAgentStaleness(&as, now)
 		out = append(out, as)
 	}
 	return out, rows.Err()
@@ -840,20 +1012,28 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
-	_, err := s.db.ExecContext(ctx, `
+	approvals := p.Approvals
+	if approvals == nil {
+		approvals = []string{}
+	}
+	approvalsJSON, err := json.Marshal(approvals)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO proposals (
 			id, cluster_id, incident_id, signal_id, rule_id, action, title, rationale,
 			namespace, resource_kind, resource_name, severity, replica_delta,
 			file_path, proposed_manifest, unified_diff,
-			policy_id, policy_name, effect, decision_reason, required_reviewers,
+			policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 			status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
 			monitoring_url, argo_ui_url, actor_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		p.ID, p.ClusterID, p.IncidentID, p.SignalID, p.RuleID, p.Action, p.Title, p.Rationale,
 		p.Namespace, p.ResourceKind, p.ResourceName, string(p.Severity), p.ReplicaDelta,
 		p.FilePath, p.ProposedManifest, p.UnifiedDiff,
-		p.PolicyID, p.PolicyName, string(p.Effect), p.DecisionReason, p.RequiredReviewers,
+		p.PolicyID, p.PolicyName, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(approvalsJSON),
 		string(p.Status), p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult,
 		p.MonitoringURL, p.ArgoUIURL, p.ActorID, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt),
 	)
@@ -862,12 +1042,20 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 
 func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 	p.UpdatedAt = time.Now().UTC()
+	approvals := p.Approvals
+	if approvals == nil {
+		approvals = []string{}
+	}
+	approvalsJSON, err := json.Marshal(approvals)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE proposals SET
-			status = ?, git_branch = ?, git_commit_sha = ?, pr_number = ?, pr_url = ?,
+			status = ?, approvals_json = ?, git_branch = ?, git_commit_sha = ?, pr_number = ?, pr_url = ?,
 			approved_by = ?, argo_sync_result = ?, updated_at = ?
 		WHERE id = ?
-	`, string(p.Status), p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult, fmtTime(p.UpdatedAt), p.ID)
+	`, string(p.Status), string(approvalsJSON), p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult, fmtTime(p.UpdatedAt), p.ID)
 	if err != nil {
 		return err
 	}
@@ -878,14 +1066,121 @@ func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 	return nil
 }
 
+// RecordApprovalAndMaybeClaimMerge atomically records a distinct human approval for a proposed item.
+// When len(approvals) reaches RequiredReviewers, it atomically claims the transition to 'merging'
+// via UPDATE ... WHERE id = ? AND status = 'proposed' (checking RowsAffected == 1) to prevent double merges.
+func (s *Store) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID, actorID string) (*domain.Proposal, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, proposalID)
+	p, err := scanProposal(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, ErrNotFound
+		}
+		return nil, false, err
+	}
+	if p.Status != domain.ProposalStatusProposed {
+		return &p, false, fmt.Errorf("%w: current status is %q", ErrInvalidProposalState, p.Status)
+	}
+	for _, existing := range p.Approvals {
+		if existing == actorID {
+			return &p, false, ErrDuplicateApproval
+		}
+	}
+
+	p.Approvals = append(p.Approvals, actorID)
+	p.UpdatedAt = time.Now().UTC()
+	approvalsJSON, err := json.Marshal(p.Approvals)
+	if err != nil {
+		return nil, false, err
+	}
+
+	required := p.RequiredReviewers
+	if required < 1 {
+		required = 1
+	}
+
+	if len(p.Approvals) < required {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE proposals SET approvals_json = ?, updated_at = ?
+			WHERE id = ? AND status = 'proposed'
+		`, string(approvalsJSON), fmtTime(p.UpdatedAt), proposalID)
+		if err != nil {
+			return nil, false, err
+		}
+		n, _ := res.RowsAffected()
+		if n != 1 {
+			return nil, false, ErrInvalidProposalState
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return &p, false, nil
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE proposals SET status = 'merging', approvals_json = ?, updated_at = ?
+		WHERE id = ? AND status = 'proposed'
+	`, string(approvalsJSON), fmtTime(p.UpdatedAt), proposalID)
+	if err != nil {
+		return nil, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil, false, ErrInvalidProposalState
+	}
+	p.Status = domain.ProposalStatusMerging
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &p, true, nil
+}
+
+// RevertProposalMergeClaim rolls a failed 'merging' claim back to 'proposed' with the prior approval list.
+func (s *Store) RevertProposalMergeClaim(ctx context.Context, proposalID string, previousApprovals []string) error {
+	if previousApprovals == nil {
+		previousApprovals = []string{}
+	}
+	approvalsJSON, err := json.Marshal(previousApprovals)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE proposals SET status = 'proposed', approvals_json = ?, updated_at = ?
+		WHERE id = ? AND status = 'merging'
+	`, string(approvalsJSON), fmtTime(time.Now().UTC()), proposalID)
+	return err
+}
+
+func (s *Store) FindOpenProposal(ctx context.Context, clusterID, namespace, resourceName, action string) (*domain.Proposal, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+proposalColumns+` FROM proposals
+		WHERE cluster_id = ? AND namespace = ? AND resource_name = ? AND action = ? AND status IN ('proposed', 'merging')
+		ORDER BY created_at DESC LIMIT 1
+	`, clusterID, namespace, resourceName, action)
+	p, err := scanProposal(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
 func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal, error) {
 	var p domain.Proposal
-	var sev, effect, status, createdAt, updatedAt string
+	var sev, effect, approvalsJSON, status, createdAt, updatedAt string
 	err := scanner.Scan(
 		&p.ID, &p.ClusterID, &p.IncidentID, &p.SignalID, &p.RuleID, &p.Action, &p.Title, &p.Rationale,
 		&p.Namespace, &p.ResourceKind, &p.ResourceName, &sev, &p.ReplicaDelta,
 		&p.FilePath, &p.ProposedManifest, &p.UnifiedDiff,
-		&p.PolicyID, &p.PolicyName, &effect, &p.DecisionReason, &p.RequiredReviewers,
+		&p.PolicyID, &p.PolicyName, &effect, &p.DecisionReason, &p.RequiredReviewers, &approvalsJSON,
 		&status, &p.GitBranch, &p.GitCommitSHA, &p.PRNumber, &p.PRURL, &p.ApprovedBy, &p.ArgoSyncResult,
 		&p.MonitoringURL, &p.ArgoUIURL, &p.ActorID, &createdAt, &updatedAt,
 	)
@@ -894,6 +1189,7 @@ func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal
 	}
 	p.Severity = domain.Severity(sev)
 	p.Effect = domain.PolicyEffect(effect)
+	_ = json.Unmarshal([]byte(approvalsJSON), &p.Approvals)
 	p.Status = domain.ProposalStatus(status)
 	p.CreatedAt = parseTime(createdAt)
 	p.UpdatedAt = parseTime(updatedAt)
@@ -904,7 +1200,7 @@ const proposalColumns = `
 	id, cluster_id, incident_id, signal_id, rule_id, action, title, rationale,
 	namespace, resource_kind, resource_name, severity, replica_delta,
 	file_path, proposed_manifest, unified_diff,
-	policy_id, policy_name, effect, decision_reason, required_reviewers,
+	policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 	status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
 	monitoring_url, argo_ui_url, actor_id, created_at, updated_at
 `
@@ -963,9 +1259,15 @@ func (s *Store) AppendAuditEvent(ctx context.Context, ev *domain.AuditEvent) err
 	return err
 }
 
-func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID string) ([]domain.AuditEvent, error) {
+func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
 	query := `
-		SELECT id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result
+		SELECT seq, id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result
 		FROM audit_events WHERE 1=1
 	`
 	var args []any
@@ -977,7 +1279,12 @@ func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID strin
 		query += ` AND proposal_id = ?`
 		args = append(args, proposalID)
 	}
-	query += ` ORDER BY seq DESC LIMIT 500`
+	if beforeSeq > 0 {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	query += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -987,7 +1294,7 @@ func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID strin
 	for rows.Next() {
 		var ev domain.AuditEvent
 		var ts, eff string
-		if err := rows.Scan(&ev.ID, &ts, &ev.ActorID, &ev.ActorType, &ev.EventType, &ev.ClusterID, &ev.ProposalID, &ev.PolicyID, &eff, &ev.Evidence, &ev.GitRef, &ev.PRURL, &ev.ArgoSyncResult); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.ID, &ts, &ev.ActorID, &ev.ActorType, &ev.EventType, &ev.ClusterID, &ev.ProposalID, &ev.PolicyID, &eff, &ev.Evidence, &ev.GitRef, &ev.PRURL, &ev.ArgoSyncResult); err != nil {
 			return nil, err
 		}
 		ev.Timestamp = parseTime(ts)
@@ -1003,10 +1310,16 @@ func (s *Store) ComputeOverview(ctx context.Context, mode domain.HubMode, versio
 		Version: version,
 	}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&ov.TotalClusters)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM agent_statuses WHERE status = 'healthy'`).Scan(&ov.HealthyAgents)
+	if agents, err := s.ListAgentStatuses(ctx); err == nil {
+		for _, a := range agents {
+			if a.Status == "healthy" {
+				ov.HealthyAgents++
+			}
+		}
+	}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings WHERE sync_status = 'Synced'`).Scan(&ov.SyncedClusters)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE status != 'resolved'`).Scan(&ov.OpenIncidents)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'proposed'`).Scan(&ov.PendingProposals)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status IN ('proposed', 'merging')`).Scan(&ov.PendingProposals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'denied'`).Scan(&ov.DeniedProposals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'synced' OR status = 'approved'`).Scan(&ov.SyncedProposals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies`).Scan(&ov.ActivePolicies)

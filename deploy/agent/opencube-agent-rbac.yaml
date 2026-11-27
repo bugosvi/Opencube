@@ -16,7 +16,10 @@ rules:
     resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["opencube.io"]
-    resources: ["proposals", "guardrailpolicies"]
+    resources: ["guardrailpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["opencube.io"]
+    resources: ["proposals"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

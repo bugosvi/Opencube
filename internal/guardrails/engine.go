@@ -19,15 +19,16 @@ var DefaultProtectedNamespaces = map[string]bool{
 }
 
 type CandidateAction struct {
-	ClusterID     string
-	ClusterLabels map[string]string
-	SignalType    string
-	Action        string
-	Namespace     string
-	ResourceKind  string
-	ResourceName  string
-	Severity      domain.Severity
-	ReplicaDelta  int
+	ClusterID      string
+	ClusterLabels  map[string]string
+	SignalType     string
+	Action         string
+	Namespace      string
+	NamespaceCount int
+	ResourceKind   string
+	ResourceName   string
+	Severity       domain.Severity
+	ReplicaDelta   int
 }
 
 type Decision struct {
@@ -140,6 +141,19 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		}
 	}
 
+	nsCount := c.NamespaceCount
+	if nsCount <= 0 {
+		nsCount = 1
+	}
+	if winner.Constraints.MaxNamespaces > 0 && nsCount > winner.Constraints.MaxNamespaces {
+		return Decision{
+			Effect:     domain.PolicyEffectDeny,
+			PolicyID:   winner.ID,
+			PolicyName: winner.Name,
+			Reason:     fmt.Sprintf("namespace count %d exceeds policy %q max_namespaces (%d)", nsCount, winner.Name, winner.Constraints.MaxNamespaces),
+		}
+	}
+
 	if winner.Constraints.AllowedStartUTC != "" && winner.Constraints.AllowedEndUTC != "" {
 		if !inUTCWindow(now, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC) {
 			return Decision{
@@ -195,6 +209,9 @@ func matchesPolicy(p domain.GuardrailPolicy, c CandidateAction) bool {
 			return false
 		}
 	case domain.PolicyScopeLabelSelector:
+		if len(p.Match.Labels) == 0 {
+			return false
+		}
 		for k, v := range p.Match.Labels {
 			if c.ClusterLabels[k] != v {
 				return false

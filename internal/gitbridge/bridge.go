@@ -64,6 +64,16 @@ func enforceBindingBoundary(binding *domain.GitBinding, proposal *domain.Proposa
 	if proposal.Effect != domain.PolicyEffectPropose {
 		return fmt.Errorf("git bridge V1 boundary: only 'propose' effect may open PRs (got %q)", proposal.Effect)
 	}
+	if err := domain.ValidateRelativePath(proposal.FilePath); err != nil {
+		return fmt.Errorf("invalid proposal file_path: %w", err)
+	}
+	baseBranch := binding.BaseBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return fmt.Errorf("invalid git base_branch: %w", err)
+	}
 	return nil
 }
 
@@ -71,10 +81,23 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 	if binding == nil {
 		return "", false
 	}
+	if err := domain.ValidateRelativePath(relPath); err != nil {
+		return "", false
+	}
+	baseBranch := binding.BaseBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return "", false
+	}
 	switch binding.Provider {
 	case domain.GitProviderLocal:
-		repoPath := b.resolveLocalPath(binding)
-		out, err := runGit(ctx, repoPath, "show", fmt.Sprintf("%s:%s", binding.BaseBranch, relPath))
+		repoPath, err := b.resolveLocalPath(binding)
+		if err != nil {
+			return "", false
+		}
+		out, err := runGit(ctx, repoPath, "show", fmt.Sprintf("%s:%s", baseBranch, relPath))
 		if err != nil {
 			return "", false
 		}
@@ -85,7 +108,7 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 			return "", false
 		}
 		u := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
-			strings.TrimRight(b.cfg.GitHubAPIBase, "/"), owner, repo, relPath, url.QueryEscape(binding.BaseBranch))
+			strings.TrimRight(b.cfg.GitHubAPIBase, "/"), url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(relPath), url.QueryEscape(baseBranch))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return "", false
@@ -103,7 +126,7 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 			Content  string `json:"content"`
 			Encoding string `json:"encoding"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
 			return "", false
 		}
 		if payload.Encoding == "base64" {
@@ -122,7 +145,7 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 			strings.TrimRight(b.cfg.GitLabAPIBase, "/"),
 			url.PathEscape(proj),
 			url.PathEscape(relPath),
-			url.QueryEscape(binding.BaseBranch),
+			url.QueryEscape(baseBranch),
 		)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -137,7 +160,7 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 		if resp.StatusCode != http.StatusOK {
 			return "", false
 		}
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		if err != nil {
 			return "", false
 		}
@@ -216,31 +239,69 @@ func prBodyMarkdown(p *domain.Proposal) string {
 
 // --- Local Git Repository Provider (real git branches, commits, and merges) ---
 
-func (b *Bridge) resolveLocalPath(binding *domain.GitBinding) string {
-	if binding.LocalPath != "" {
-		return binding.LocalPath
+func validateClusterIDPathSegment(clusterID string) error {
+	if clusterID == "" || clusterID == "." || clusterID == ".." {
+		return fmt.Errorf("invalid cluster_id %q", clusterID)
+	}
+	if strings.ContainsAny(clusterID, "/\\") {
+		return fmt.Errorf("invalid cluster_id %q: contains path separator", clusterID)
+	}
+	for _, r := range clusterID {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid cluster_id %q: contains control character", clusterID)
+		}
+	}
+	return nil
+}
+
+func (b *Bridge) resolveLocalPath(binding *domain.GitBinding) (string, error) {
+	if err := validateClusterIDPathSegment(binding.ClusterID); err != nil {
+		return "", err
 	}
 	base := b.cfg.LocalReposDir
 	if base == "" {
 		base = filepath.Join(os.TempDir(), "opencube-gitops-repos")
 	}
-	return filepath.Join(base, binding.ClusterID)
+	absBase, err := filepath.Abs(filepath.Clean(base))
+	if err != nil {
+		return "", fmt.Errorf("resolve local repos base dir: %w", err)
+	}
+	repoPath, err := filepath.Abs(filepath.Clean(filepath.Join(absBase, binding.ClusterID)))
+	if err != nil {
+		return "", fmt.Errorf("resolve local repo path: %w", err)
+	}
+	rel, err := filepath.Rel(absBase, repoPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("local repo path for cluster %q escapes base directory", binding.ClusterID)
+	}
+	return repoPath, nil
+}
+
+// LocalRepoPath returns the confined local GitOps repository directory for a cluster binding.
+func (b *Bridge) LocalRepoPath(binding *domain.GitBinding) (string, error) {
+	return b.resolveLocalPath(binding)
 }
 
 func (b *Bridge) EnsureLocalRepo(ctx context.Context, binding *domain.GitBinding) (string, error) {
 	b.localMu.Lock()
 	defer b.localMu.Unlock()
 
-	repoPath := b.resolveLocalPath(binding)
-	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err == nil {
-		return repoPath, nil
-	}
-	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+	repoPath, err := b.resolveLocalPath(binding)
+	if err != nil {
 		return "", err
 	}
 	baseBranch := binding.BaseBranch
 	if baseBranch == "" {
 		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return "", fmt.Errorf("invalid base branch: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err == nil {
+		return repoPath, nil
+	}
+	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+		return "", err
 	}
 	if _, err := runGit(ctx, repoPath, "init", "-b", baseBranch); err != nil {
 		return "", err
@@ -250,7 +311,7 @@ func (b *Bridge) EnsureLocalRepo(ctx context.Context, binding *domain.GitBinding
 	if err := os.WriteFile(readmePath, []byte(content), 0o644); err != nil {
 		return "", err
 	}
-	if _, err := runGit(ctx, repoPath, "add", "README.md"); err != nil {
+	if _, err := runGit(ctx, repoPath, "add", "--", "README.md"); err != nil {
 		return "", err
 	}
 	if _, err := runGit(ctx, repoPath, "-c", "user.name=OpenCube Bootstrap", "-c", "user.email=gitbridge@opencube.io", "commit", "-m", "chore: bootstrap cluster GitOps repository"); err != nil {
@@ -260,6 +321,9 @@ func (b *Bridge) EnsureLocalRepo(ctx context.Context, binding *domain.GitBinding
 }
 
 func (b *Bridge) openLocalPR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal) (*PRResult, error) {
+	if err := domain.ValidateRelativePath(p.FilePath); err != nil {
+		return nil, fmt.Errorf("invalid proposal file_path: %w", err)
+	}
 	repoPath, err := b.EnsureLocalRepo(ctx, binding)
 	if err != nil {
 		return nil, err
@@ -272,41 +336,72 @@ func (b *Bridge) openLocalPR(ctx context.Context, binding *domain.GitBinding, p 
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return nil, fmt.Errorf("invalid base branch: %w", err)
+	}
 	branch := fmt.Sprintf("opencube/propose/%s", p.ID)
-
-	if _, err := runGit(ctx, repoPath, "checkout", baseBranch); err != nil {
-		return nil, err
-	}
-	if _, err := runGit(ctx, repoPath, "checkout", "-B", branch); err != nil {
-		return nil, err
+	if err := domain.ValidateGitBranchName(branch); err != nil {
+		return nil, fmt.Errorf("invalid proposal branch: %w", err)
 	}
 
-	fullFile := filepath.Join(repoPath, filepath.FromSlash(p.FilePath))
-	if err := os.MkdirAll(filepath.Dir(fullFile), 0o755); err != nil {
+	cleanRepoPath, err := filepath.Abs(filepath.Clean(repoPath))
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(fullFile, []byte(p.ProposedManifest), 0o644); err != nil {
+	cleanFullFile, err := filepath.Abs(filepath.Clean(filepath.Join(cleanRepoPath, filepath.FromSlash(p.FilePath))))
+	if err != nil {
 		return nil, err
 	}
-	if _, err := runGit(ctx, repoPath, "add", p.FilePath); err != nil {
+	rel, err := filepath.Rel(cleanRepoPath, cleanFullFile)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("path traversal rejected: %q escapes repository root", p.FilePath)
+	}
+	if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+		return nil, fmt.Errorf("invalid proposal file_path %q: cannot write inside .git", p.FilePath)
+	}
+
+	if _, err := runGit(ctx, cleanRepoPath, "checkout", baseBranch); err != nil {
+		return nil, err
+	}
+	if _, err := runGit(ctx, cleanRepoPath, "checkout", "-B", branch); err != nil {
+		return nil, err
+	}
+
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_, _ = runGit(ctx, cleanRepoPath, "reset", "--hard")
+			_, _ = runGit(ctx, cleanRepoPath, "clean", "-fd")
+			_, _ = runGit(ctx, cleanRepoPath, "checkout", baseBranch)
+		}
+	}()
+
+	if err := os.MkdirAll(filepath.Dir(cleanFullFile), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(cleanFullFile, []byte(p.ProposedManifest), 0o644); err != nil {
+		return nil, err
+	}
+	if _, err := runGit(ctx, cleanRepoPath, "add", "--", p.FilePath); err != nil {
 		return nil, err
 	}
 	commitMsg := fmt.Sprintf("propose(%s): %s\n\nProposal-ID: %s\nPolicy-ID: %s\nActor: %s", p.Namespace, p.Title, p.ID, p.PolicyID, p.ActorID)
-	if _, err := runGit(ctx, repoPath, "-c", "user.name=OpenCube Git Bridge", "-c", "user.email=gitbridge@opencube.io", "commit", "-m", commitMsg); err != nil {
+	if _, err := runGit(ctx, cleanRepoPath, "-c", "user.name=OpenCube Git Bridge", "-c", "user.email=gitbridge@opencube.io", "commit", "-m", commitMsg); err != nil {
 		return nil, err
 	}
-	shaOut, err := runGit(ctx, repoPath, "rev-parse", "HEAD")
+	shaOut, err := runGit(ctx, cleanRepoPath, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, err
 	}
 	sha := strings.TrimSpace(shaOut)
 
 	// Return working tree cleanly to baseBranch so baseBranch remains untouched until human approval!
-	if _, err := runGit(ctx, repoPath, "checkout", baseBranch); err != nil {
+	if _, err := runGit(ctx, cleanRepoPath, "checkout", baseBranch); err != nil {
 		return nil, err
 	}
+	succeeded = true
 
-	prDir := filepath.Join(repoPath, ".git", "opencube-prs")
+	prDir := filepath.Join(cleanRepoPath, ".git", "opencube-prs")
 	_ = os.MkdirAll(prDir, 0o755)
 	entries, _ := os.ReadDir(prDir)
 	prNum := len(entries) + 1
@@ -338,16 +433,26 @@ func (b *Bridge) mergeLocalPR(ctx context.Context, binding *domain.GitBinding, p
 	b.localMu.Lock()
 	defer b.localMu.Unlock()
 
-	repoPath := b.resolveLocalPath(binding)
+	repoPath, err := b.resolveLocalPath(binding)
+	if err != nil {
+		return "", err
+	}
 	baseBranch := binding.BaseBranch
 	if baseBranch == "" {
 		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return "", fmt.Errorf("invalid base branch: %w", err)
+	}
+	if err := domain.ValidateGitBranchName(p.GitBranch); err != nil {
+		return "", fmt.Errorf("invalid proposal branch: %w", err)
 	}
 	if _, err := runGit(ctx, repoPath, "checkout", baseBranch); err != nil {
 		return "", err
 	}
 	mergeMsg := fmt.Sprintf("Merge pull request #%d from %s\n\n%s\nApproved-By: %s", p.PRNumber, p.GitBranch, p.Title, approvedBy)
 	if _, err := runGit(ctx, repoPath, "-c", "user.name=OpenCube Git Bridge", "-c", "user.email=gitbridge@opencube.io", "merge", "--no-ff", p.GitBranch, "-m", mergeMsg); err != nil {
+		_, _ = runGit(ctx, repoPath, "merge", "--abort")
 		return "", err
 	}
 	shaOut, err := runGit(ctx, repoPath, "rev-parse", "HEAD")
@@ -360,8 +465,13 @@ func (b *Bridge) mergeLocalPR(ctx context.Context, binding *domain.GitBinding, p
 func (b *Bridge) closeLocalPR(_ context.Context, binding *domain.GitBinding, p *domain.Proposal, rejectedBy string) error {
 	b.localMu.Lock()
 	defer b.localMu.Unlock()
-	repoPath := b.resolveLocalPath(binding)
-	prFile := filepath.Join(repoPath, ".git", "opencube-prs", fmt.Sprintf("%d.json", p.PRNumber))
+	repoPath, err := b.resolveLocalPath(binding)
+	if err != nil {
+		return err
+	}
+	prDir := filepath.Join(repoPath, ".git", "opencube-prs")
+	_ = os.MkdirAll(prDir, 0o755)
+	prFile := filepath.Join(prDir, fmt.Sprintf("%d.json", p.PRNumber))
 	meta, _ := json.MarshalIndent(map[string]any{
 		"pr_number":   p.PRNumber,
 		"proposal_id": p.ID,
@@ -393,6 +503,13 @@ func (b *Bridge) openGitHubPR(ctx context.Context, binding *domain.GitBinding, p
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return nil, fmt.Errorf("invalid base branch: %w", err)
+	}
+	branch := fmt.Sprintf("opencube/propose/%s", p.ID)
+	if err := domain.ValidateGitBranchName(branch); err != nil {
+		return nil, fmt.Errorf("invalid proposal branch: %w", err)
+	}
 
 	// 1. Resolve base branch SHA
 	var refResp struct {
@@ -400,25 +517,29 @@ func (b *Bridge) openGitHubPR(ctx context.Context, binding *domain.GitBinding, p
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s", apiBase, owner, repo, baseBranch), nil, &refResp, true); err != nil {
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(baseBranch)), nil, &refResp, true); err != nil {
 		return nil, fmt.Errorf("github get base branch: %w", err)
 	}
 
 	// 2. Create proposal branch
-	branch := fmt.Sprintf("opencube/propose/%s", p.ID)
 	createRefBody := map[string]any{
 		"ref": "refs/heads/" + branch,
 		"sha": refResp.Object.SHA,
 	}
-	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/refs", apiBase, owner, repo), createRefBody, nil, true); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/refs", apiBase, url.PathEscape(owner), url.PathEscape(repo)), createRefBody, nil, true); err != nil {
 		return nil, fmt.Errorf("github create branch: %w", err)
 	}
 
-	// 3. Check if file already exists on baseBranch to include its blob SHA if updating
+	// 3. Check if file already exists on branch to include its blob SHA if updating; distinguish 404 from real errors.
 	var existingFile struct {
 		SHA string `json:"sha"`
 	}
-	_ = b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s", apiBase, owner, repo, p.FilePath, url.QueryEscape(branch)), nil, &existingFile, true)
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(p.FilePath), url.QueryEscape(branch)), nil, &existingFile, true); err != nil {
+		var statusErr *httpStatusError
+		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusNotFound {
+			return nil, fmt.Errorf("github check existing file: %w", err)
+		}
+	}
 
 	// 4. Commit manifest to branch
 	putBody := map[string]any{
@@ -434,7 +555,7 @@ func (b *Bridge) openGitHubPR(ctx context.Context, binding *domain.GitBinding, p
 			SHA string `json:"sha"`
 		} `json:"commit"`
 	}
-	if err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/contents/%s", apiBase, owner, repo, p.FilePath), putBody, &commitResp, true); err != nil {
+	if err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/contents/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(p.FilePath)), putBody, &commitResp, true); err != nil {
 		return nil, fmt.Errorf("github commit manifest: %w", err)
 	}
 
@@ -449,7 +570,7 @@ func (b *Bridge) openGitHubPR(ctx context.Context, binding *domain.GitBinding, p
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 	}
-	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/pulls", apiBase, owner, repo), prReq, &prResp, true); err != nil {
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/pulls", apiBase, url.PathEscape(owner), url.PathEscape(repo)), prReq, &prResp, true); err != nil {
 		return nil, fmt.Errorf("github create pull request: %w", err)
 	}
 
@@ -463,6 +584,9 @@ func (b *Bridge) openGitHubPR(ctx context.Context, binding *domain.GitBinding, p
 
 func (b *Bridge) mergeGitHubPR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal, approvedBy string) (string, error) {
 	owner, repo := parseOwnerRepo(binding)
+	if owner == "" || repo == "" {
+		return "", fmt.Errorf("cannot parse GitHub owner/repo from %q", binding.RepoURL)
+	}
 	apiBase := strings.TrimRight(b.cfg.GitHubAPIBase, "/")
 	body := map[string]any{
 		"commit_title":   fmt.Sprintf("Merge OpenCube proposal %s (%s)", p.ID, p.Title),
@@ -472,7 +596,7 @@ func (b *Bridge) mergeGitHubPR(ctx context.Context, binding *domain.GitBinding, 
 	var resp struct {
 		SHA string `json:"sha"`
 	}
-	if err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge", apiBase, owner, repo, p.PRNumber), body, &resp, true); err != nil {
+	if err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge", apiBase, url.PathEscape(owner), url.PathEscape(repo), p.PRNumber), body, &resp, true); err != nil {
 		return "", err
 	}
 	return resp.SHA, nil
@@ -480,23 +604,40 @@ func (b *Bridge) mergeGitHubPR(ctx context.Context, binding *domain.GitBinding, 
 
 func (b *Bridge) closeGitHubPR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal) error {
 	owner, repo := parseOwnerRepo(binding)
+	if owner == "" || repo == "" {
+		return fmt.Errorf("cannot parse GitHub owner/repo from %q", binding.RepoURL)
+	}
 	apiBase := strings.TrimRight(b.cfg.GitHubAPIBase, "/")
-	return b.doJSON(ctx, http.MethodPatch, fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, owner, repo, p.PRNumber), map[string]any{"state": "closed"}, nil, true)
+	return b.doJSON(ctx, http.MethodPatch, fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(repo), p.PRNumber), map[string]any{"state": "closed"}, nil, true)
 }
 
 // --- GitLab REST API v4 Provider ---
 
 func (b *Bridge) openGitLabMR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal) (*PRResult, error) {
-	proj := url.PathEscape(parseGitLabProject(binding))
+	rawProj := parseGitLabProject(binding)
+	if rawProj == "" {
+		return nil, fmt.Errorf("cannot parse GitLab project from %q", binding.RepoURL)
+	}
+	proj := url.PathEscape(rawProj)
 	apiBase := strings.TrimRight(b.cfg.GitLabAPIBase, "/")
 	baseBranch := binding.BaseBranch
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return nil, fmt.Errorf("invalid base branch: %w", err)
+	}
 	branch := fmt.Sprintf("opencube/propose/%s", p.ID)
+	if err := domain.ValidateGitBranchName(branch); err != nil {
+		return nil, fmt.Errorf("invalid proposal branch: %w", err)
+	}
 
 	action := "create"
-	if _, exists := b.ReadManifest(ctx, binding, p.FilePath); exists {
+	exists, err := b.gitLabFileExists(ctx, apiBase, proj, p.FilePath, baseBranch)
+	if err != nil {
+		return nil, fmt.Errorf("gitlab check existing file: %w", err)
+	}
+	if exists {
 		action = "update"
 	}
 	commitBody := map[string]any{
@@ -537,22 +678,65 @@ func (b *Bridge) openGitLabMR(ctx context.Context, binding *domain.GitBinding, p
 	}, nil
 }
 
+func (b *Bridge) gitLabFileExists(ctx context.Context, apiBase, escapedProj, relPath, ref string) (bool, error) {
+	u := fmt.Sprintf("%s/projects/%s/repository/files/%s?ref=%s",
+		apiBase, escapedProj, url.PathEscape(relPath), url.QueryEscape(ref))
+	err := b.doJSON(ctx, http.MethodGet, u, nil, nil, false)
+	if err == nil {
+		return true, nil
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
 func (b *Bridge) mergeGitLabMR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal, approvedBy string) (string, error) {
-	proj := url.PathEscape(parseGitLabProject(binding))
+	rawProj := parseGitLabProject(binding)
+	if rawProj == "" {
+		return "", fmt.Errorf("cannot parse GitLab project from %q", binding.RepoURL)
+	}
+	proj := url.PathEscape(rawProj)
 	apiBase := strings.TrimRight(b.cfg.GitLabAPIBase, "/")
 	var resp struct {
-		SHA string `json:"sha"`
+		MergeCommitSHA  string `json:"merge_commit_sha"`
+		SquashCommitSHA string `json:"squash_commit_sha"`
+		SHA             string `json:"sha"`
 	}
 	err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/projects/%s/merge_requests/%d/merge", apiBase, proj, p.PRNumber), map[string]any{
 		"merge_commit_message": fmt.Sprintf("Merge OpenCube proposal %s (Approved-By: %s)", p.ID, approvedBy),
 	}, &resp, false)
-	return resp.SHA, err
+	if err != nil {
+		return "", err
+	}
+	sha := resp.MergeCommitSHA
+	if sha == "" {
+		sha = resp.SquashCommitSHA
+	}
+	if sha == "" {
+		sha = resp.SHA
+	}
+	return sha, nil
 }
 
 func (b *Bridge) closeGitLabMR(ctx context.Context, binding *domain.GitBinding, p *domain.Proposal) error {
-	proj := url.PathEscape(parseGitLabProject(binding))
+	rawProj := parseGitLabProject(binding)
+	if rawProj == "" {
+		return fmt.Errorf("cannot parse GitLab project from %q", binding.RepoURL)
+	}
+	proj := url.PathEscape(rawProj)
 	apiBase := strings.TrimRight(b.cfg.GitLabAPIBase, "/")
 	return b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/projects/%s/merge_requests/%d", apiBase, proj, p.PRNumber), map[string]any{"state_event": "close"}, nil, false)
+}
+
+type httpStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
 }
 
 func (b *Bridge) doJSON(ctx context.Context, method, fullURL string, reqBody any, respBody any, isGitHub bool) error {
@@ -583,10 +767,10 @@ func (b *Bridge) doJSON(ctx context.Context, method, fullURL string, reqBody any
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return &httpStatusError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
 	}
 	if respBody != nil {
-		return json.NewDecoder(resp.Body).Decode(respBody)
+		return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(respBody)
 	}
 	return nil
 }
@@ -604,16 +788,49 @@ func (b *Bridge) setGitLabHeaders(req *http.Request) {
 	}
 }
 
+func escapeGitPath(relPath string) string {
+	parts := strings.Split(relPath, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func extractRepoPath(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
+	u = strings.TrimSuffix(u, "/")
+	u = strings.TrimSuffix(u, ".git")
+	if strings.Contains(u, "://") {
+		if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
+			return strings.Trim(parsed.Path, "/")
+		}
+		return ""
+	}
+	// SCP-style SSH URL: e.g. git@github.com:owner/repo.git
+	if colon := strings.Index(u, ":"); colon > 0 {
+		hostPart := u[:colon]
+		pathPart := u[colon+1:]
+		if !strings.Contains(hostPart, "/") && pathPart != "" {
+			return strings.Trim(pathPart, "/")
+		}
+	}
+	return ""
+}
+
 func parseOwnerRepo(binding *domain.GitBinding) (string, string) {
 	if binding.RepoOwner != "" && binding.RepoName != "" {
 		return binding.RepoOwner, binding.RepoName
 	}
-	u := strings.TrimSuffix(strings.TrimSpace(binding.RepoURL), ".git")
-	if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
-		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
-		if len(parts) >= 2 {
-			return parts[len(parts)-2], parts[len(parts)-1]
-		}
+	p := extractRepoPath(binding.RepoURL)
+	if p == "" {
+		return "", ""
+	}
+	parts := strings.Split(p, "/")
+	if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
+		return parts[len(parts)-2], parts[len(parts)-1]
 	}
 	return "", ""
 }
@@ -622,9 +839,9 @@ func parseGitLabProject(binding *domain.GitBinding) string {
 	if binding.RepoOwner != "" && binding.RepoName != "" {
 		return binding.RepoOwner + "/" + binding.RepoName
 	}
-	u := strings.TrimSuffix(strings.TrimSpace(binding.RepoURL), ".git")
-	if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
-		return strings.Trim(parsed.Path, "/")
+	p := extractRepoPath(binding.RepoURL)
+	if strings.Contains(p, "/") {
+		return p
 	}
 	return ""
 }

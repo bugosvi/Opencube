@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -126,7 +127,7 @@ func (p *PrometheusAdapter) PollBaselineSignals(ctx context.Context, clusterID, 
 		summary   string
 	}{
 		{
-			expr:      `sum by (namespace, deployment, container) (rate(container_cpu_usage_seconds_total{container!=""}[5m])) / sum by (namespace, deployment, container) ( kube_pod_container_resource_limits{resource="cpu"} )`,
+			expr:      `sum by (namespace, pod, container) (rate(container_cpu_usage_seconds_total{container!=""}[5m])) / sum by (namespace, pod, container) (kube_pod_container_resource_limits{resource="cpu"})`,
 			sigType:   "HighSaturation",
 			severity:  domain.SeverityMedium,
 			metricKey: "cpu_utilization_ratio",
@@ -134,7 +135,7 @@ func (p *PrometheusAdapter) PollBaselineSignals(ctx context.Context, clusterID, 
 			summary:   "Prometheus baseline detected sustained CPU saturation above 85% of container limit",
 		},
 		{
-			expr:      `sum by (namespace, deployment, container) (increase(kube_pod_container_status_restarts_total[15m]))`,
+			expr:      `sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total[15m]))`,
 			sigType:   "CrashLoopBackOff",
 			severity:  domain.SeverityHigh,
 			metricKey: "restarts_15m",
@@ -161,11 +162,19 @@ func (p *PrometheusAdapter) PollBaselineSignals(ctx context.Context, clusterID, 
 		if err != nil {
 			return nil, fmt.Errorf("query prometheus: %w", err)
 		}
+		if resp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("prometheus query returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		}
 		var pr promQueryResponse
-		decErr := json.NewDecoder(resp.Body).Decode(&pr)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&pr)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || decErr != nil || pr.Status != "success" {
-			continue
+		if decErr != nil {
+			return nil, fmt.Errorf("decode prometheus response: %w", decErr)
+		}
+		if pr.Status != "success" {
+			return nil, fmt.Errorf("prometheus query failed with status %q", pr.Status)
 		}
 		for _, sample := range pr.Data.Result {
 			if len(sample.Value) < 2 {

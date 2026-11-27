@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -16,25 +18,36 @@ import (
 	"github.com/bugosvi/Opencube/internal/signals"
 )
 
+const (
+	defaultSeenTTL = 1 * time.Hour
+	maxSeenEntries = 10000
+	inClusterCA    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	inClusterToken = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+)
+
 type Config struct {
-	HubURL         string
-	ClusterID      string
-	AgentToken     string
-	AgentID        string
-	Version        string
-	ServiceAccount string
-	KubeAPIURL     string
-	KubeBearerTok  string
-	PrometheusURL  string
-	MonitoringURL  string
-	PollInterval   time.Duration
-	HTTPClient     *http.Client
+	HubURL                string
+	ClusterID             string
+	AgentToken            string
+	AgentID               string
+	Version               string
+	ServiceAccount        string
+	KubeAPIURL            string
+	KubeBearerTok         string
+	PrometheusURL         string
+	MonitoringURL         string
+	PollInterval          time.Duration
+	InsecureSkipTLSVerify bool
+	HTTPClient            *http.Client
+	KubeHTTPClient        *http.Client
 }
 
 type Runtime struct {
-	cfg      Config
-	prom     *signals.PrometheusAdapter
-	seenUIDs map[string]bool
+	cfg        Config
+	hubClient  *http.Client
+	kubeClient *http.Client
+	prom       *signals.PrometheusAdapter
+	seenUIDs   map[string]time.Time
 }
 
 func NewRuntime(cfg Config) *Runtime {
@@ -52,27 +65,120 @@ func NewRuntime(cfg Config) *Runtime {
 	}
 	if cfg.KubeAPIURL == "" && os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
 		cfg.KubeAPIURL = fmt.Sprintf("https://%s:%s", os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT"))
-		if rawTok, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token"); err == nil {
+		if rawTok, err := os.ReadFile(inClusterToken); err == nil {
 			cfg.KubeBearerTok = strings.TrimSpace(string(rawTok))
 		}
 	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{
-			Timeout: 12 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			},
+
+	hubClient := cfg.HTTPClient
+	if hubClient == nil {
+		hubClient = buildStandardHTTPClient(cfg.InsecureSkipTLSVerify)
+	}
+
+	kubeClient := cfg.KubeHTTPClient
+	if kubeClient == nil {
+		if cfg.HTTPClient != nil {
+			kubeClient = cfg.HTTPClient
+		} else {
+			kubeClient = buildKubeHTTPClient(cfg.InsecureSkipTLSVerify)
 		}
 	}
+
 	return &Runtime{
-		cfg:      cfg,
-		prom:     signals.NewPrometheusAdapter(cfg.HTTPClient),
-		seenUIDs: make(map[string]bool),
+		cfg:        cfg,
+		hubClient:  hubClient,
+		kubeClient: kubeClient,
+		prom:       signals.NewPrometheusAdapter(hubClient),
+		seenUIDs:   make(map[string]time.Time),
 	}
+}
+
+func buildStandardHTTPClient(insecureSkipVerify bool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if insecureSkipVerify {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return &http.Client{
+		Timeout:   12 * time.Second,
+		Transport: transport,
+	}
+}
+
+func buildKubeHTTPClient(insecureSkipVerify bool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: insecureSkipVerify,
+	}
+	if caPEM, err := os.ReadFile(inClusterCA); err == nil && len(caPEM) > 0 {
+		pool, poolErr := x509.SystemCertPool()
+		if poolErr != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if pool.AppendCertsFromPEM(caPEM) {
+			tlsCfg.RootCAs = pool
+		}
+	}
+	transport.TLSClientConfig = tlsCfg
+	return &http.Client{
+		Timeout:   12 * time.Second,
+		Transport: transport,
+	}
+}
+
+func (rt *Runtime) isSeen(key string, now time.Time) bool {
+	if key == "" {
+		return false
+	}
+	exp, ok := rt.seenUIDs[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(rt.seenUIDs, key)
+		return false
+	}
+	return true
+}
+
+func (rt *Runtime) markSeen(key string, now time.Time) {
+	if key == "" {
+		return
+	}
+	// Evict expired entries first.
+	for k, exp := range rt.seenUIDs {
+		if now.After(exp) {
+			delete(rt.seenUIDs, k)
+		}
+	}
+	// If still at capacity, evict the oldest entries to bound memory.
+	for len(rt.seenUIDs) >= maxSeenEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, exp := range rt.seenUIDs {
+			if first || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(rt.seenUIDs, oldestKey)
+	}
+	rt.seenUIDs[key] = now.Add(defaultSeenTTL)
+}
+
+type fetchedK8sEvent struct {
+	uid   string
+	event signals.K8sRawEvent
 }
 
 // RunOnce executes a single observation + heartbeat cycle (read-only against cluster/Prometheus; reports to Hub).
 func (rt *Runtime) RunOnce(ctx context.Context) error {
+	now := time.Now().UTC()
 	k8sVer, nodeCount := rt.probeClusterMetadata(ctx)
 	hb := domain.AgentStatus{
 		AgentID:        rt.cfg.AgentID,
@@ -89,30 +195,41 @@ func (rt *Runtime) RunOnce(ctx context.Context) error {
 	}
 
 	if rt.cfg.KubeAPIURL != "" {
-		events, err := rt.fetchK8sWarningEvents(ctx)
-		if err == nil {
+		events, err := rt.fetchK8sWarningEvents(ctx, now)
+		if err != nil {
+			log.Printf("opencube-agent: fetch k8s events failed: %v", err)
+		} else {
 			for _, ev := range events {
-				_ = rt.postHub(ctx, "/api/v1/signals", map[string]any{
+				if err := rt.postHub(ctx, "/api/v1/signals", map[string]any{
 					"cluster_id": rt.cfg.ClusterID,
-					"k8s_event":  ev,
-				})
+					"k8s_event":  ev.event,
+				}); err != nil {
+					log.Printf("opencube-agent: post k8s event %s failed: %v", ev.uid, err)
+					continue
+				}
+				rt.markSeen("k8s:"+ev.uid, now)
 			}
 		}
 	}
 
 	if rt.cfg.PrometheusURL != "" {
 		polled, err := rt.prom.PollBaselineSignals(ctx, rt.cfg.ClusterID, "system:agent:"+rt.cfg.ClusterID, rt.cfg.PrometheusURL, rt.cfg.MonitoringURL)
-		if err == nil {
+		if err != nil {
+			log.Printf("opencube-agent: poll prometheus signals failed: %v", err)
+		} else {
 			for _, sig := range polled {
 				key := fmt.Sprintf("prom:%s:%s:%s", sig.Type, sig.Namespace, sig.ResourceName)
-				if rt.seenUIDs[key] {
+				if rt.isSeen(key, now) {
 					continue
 				}
-				rt.seenUIDs[key] = true
-				_ = rt.postHub(ctx, "/api/v1/signals", map[string]any{
+				if err := rt.postHub(ctx, "/api/v1/signals", map[string]any{
 					"cluster_id": rt.cfg.ClusterID,
 					"signal":     sig,
-				})
+				}); err != nil {
+					log.Printf("opencube-agent: post prometheus signal %s failed: %v", key, err)
+					continue
+				}
+				rt.markSeen(key, now)
 			}
 		}
 	}
@@ -130,16 +247,18 @@ func (rt *Runtime) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			_ = rt.RunOnce(ctx)
+			if err := rt.RunOnce(ctx); err != nil {
+				log.Printf("opencube-agent: cycle error: %v", err)
+			}
 		}
 	}
 }
 
 func (rt *Runtime) probeClusterMetadata(ctx context.Context) (string, int) {
 	if rt.cfg.KubeAPIURL == "" {
-		return "v1.30+imported", 3
+		return "unknown", 0
 	}
-	k8sVer := "v1.30"
+	k8sVer := "unknown"
 	if body, err := rt.getKube(ctx, "/version"); err == nil {
 		var v struct {
 			GitVersion string `json:"gitVersion"`
@@ -148,19 +267,19 @@ func (rt *Runtime) probeClusterMetadata(ctx context.Context) (string, int) {
 			k8sVer = v.GitVersion
 		}
 	}
-	nodes := 1
+	nodes := 0
 	if body, err := rt.getKube(ctx, "/api/v1/nodes"); err == nil {
 		var nl struct {
 			Items []any `json:"items"`
 		}
-		if json.Unmarshal(body, &nl) == nil && len(nl.Items) > 0 {
+		if json.Unmarshal(body, &nl) == nil {
 			nodes = len(nl.Items)
 		}
 	}
 	return k8sVer, nodes
 }
 
-func (rt *Runtime) fetchK8sWarningEvents(ctx context.Context) ([]signals.K8sRawEvent, error) {
+func (rt *Runtime) fetchK8sWarningEvents(ctx context.Context, now time.Time) ([]fetchedK8sEvent, error) {
 	body, err := rt.getKube(ctx, "/api/v1/events")
 	if err != nil {
 		return nil, err
@@ -185,27 +304,27 @@ func (rt *Runtime) fetchK8sWarningEvents(ctx context.Context) ([]signals.K8sRawE
 	if err := json.Unmarshal(body, &list); err != nil {
 		return nil, err
 	}
-	var out []signals.K8sRawEvent
+	var out []fetchedK8sEvent
 	for _, item := range list.Items {
-		if item.Metadata.UID != "" && rt.seenUIDs[item.Metadata.UID] {
+		if item.Metadata.UID != "" && rt.isSeen("k8s:"+item.Metadata.UID, now) {
 			continue
-		}
-		if item.Metadata.UID != "" {
-			rt.seenUIDs[item.Metadata.UID] = true
 		}
 		ns := item.InvolvedObject.Namespace
 		if ns == "" {
 			ns = item.Metadata.Namespace
 		}
-		out = append(out, signals.K8sRawEvent{
-			Reason:       item.Reason,
-			Message:      item.Message,
-			Type:         item.Type,
-			Namespace:    ns,
-			InvolvedKind: item.InvolvedObject.Kind,
-			InvolvedName: item.InvolvedObject.Name,
-			Count:        item.Count,
-			Timestamp:    time.Now().UTC(),
+		out = append(out, fetchedK8sEvent{
+			uid: item.Metadata.UID,
+			event: signals.K8sRawEvent{
+				Reason:       item.Reason,
+				Message:      item.Message,
+				Type:         item.Type,
+				Namespace:    ns,
+				InvolvedKind: item.InvolvedObject.Kind,
+				InvolvedName: item.InvolvedObject.Name,
+				Count:        item.Count,
+				Timestamp:    now,
+			},
 		})
 	}
 	return out, nil
@@ -219,7 +338,7 @@ func (rt *Runtime) getKube(ctx context.Context, apiPath string) ([]byte, error) 
 	if rt.cfg.KubeBearerTok != "" {
 		req.Header.Set("Authorization", "Bearer "+rt.cfg.KubeBearerTok)
 	}
-	resp, err := rt.cfg.HTTPClient.Do(req)
+	resp, err := rt.kubeClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +346,7 @@ func (rt *Runtime) getKube(ctx context.Context, apiPath string) ([]byte, error) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("kube api %s: status %d", apiPath, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
 func (rt *Runtime) postHub(ctx context.Context, apiPath string, payload any) error {
@@ -241,7 +360,7 @@ func (rt *Runtime) postHub(ctx context.Context, apiPath string, payload any) err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+rt.cfg.AgentToken)
-	resp, err := rt.cfg.HTTPClient.Do(req)
+	resp, err := rt.hubClient.Do(req)
 	if err != nil {
 		return err
 	}

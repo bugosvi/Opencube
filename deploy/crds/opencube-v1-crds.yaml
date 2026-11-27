@@ -58,6 +58,10 @@ spec:
                     namespaces:
                       type: array
                       items: { type: string }
+                    labels:
+                      type: object
+                      additionalProperties:
+                        type: string
                 constraints:
                   type: object
                   properties:

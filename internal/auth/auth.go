@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -47,19 +50,33 @@ type Config struct {
 	EnableDevOIDC  bool
 	OIDCIssuerURL  string
 	OIDCClientID   string
+	JWKSCooldown   time.Duration
 	HTTPClient     *http.Client
 }
 
 type Authenticator struct {
-	cfg       Config
-	jwksMu    sync.Mutex
-	jwksCache map[string]*rsa.PublicKey
-	jwksExp   time.Time
+	cfg             Config
+	jwksMu          sync.Mutex
+	jwksCache       map[string]*rsa.PublicKey
+	jwksFirstKey    *rsa.PublicKey
+	jwksExp         time.Time
+	jwksLastRefresh time.Time
 }
+
+const (
+	defaultJWKSCooldown = 30 * time.Second
+	maxOIDCResponseBody = 1 << 20 // 1 MiB
+)
 
 func NewAuthenticator(cfg Config) (*Authenticator, error) {
 	if len(cfg.SigningSecret) < 16 {
 		return nil, errors.New("auth signing secret must be at least 16 bytes")
+	}
+	if strings.TrimSpace(cfg.OIDCIssuerURL) != "" && strings.TrimSpace(cfg.OIDCClientID) == "" {
+		return nil, errors.New("oidc_client_id is required when oidc_issuer_url is configured")
+	}
+	if cfg.JWKSCooldown <= 0 {
+		cfg.JWKSCooldown = defaultJWKSCooldown
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
@@ -80,8 +97,10 @@ func (a *Authenticator) IssueUserToken(subject, email, name string, role Role, t
 	if role == "" {
 		role = RoleOperator
 	}
-	if role == RoleAgent {
-		return "", errors.New("cannot issue agent token through user login flow")
+	switch role {
+	case RoleAdmin, RoleOperator, RoleViewer:
+	default:
+		return "", fmt.Errorf("invalid user role %q", role)
 	}
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
@@ -150,7 +169,7 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 				return nil, fmt.Errorf("unexpected signing method %v", t.Header["alg"])
 			}
 			return a.cfg.SigningSecret, nil
-		}, jwt.WithExpirationRequired())
+		}, jwt.WithExpirationRequired(), jwt.WithIssuer(localIssuer), jwt.WithAudience("opencube-hub"))
 		if err != nil || !parsed.Valid {
 			return nil, fmt.Errorf("invalid token: %w", err)
 		}
@@ -181,9 +200,10 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 	}
 
 	mapClaims := jwt.MapClaims{}
-	opts := []jwt.ParserOption{jwt.WithExpirationRequired()}
-	if a.cfg.OIDCClientID != "" {
-		opts = append(opts, jwt.WithAudience(a.cfg.OIDCClientID))
+	opts := []jwt.ParserOption{
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuer(unverified.Issuer),
+		jwt.WithAudience(a.cfg.OIDCClientID),
 	}
 	parsed, err := jwt.ParseWithClaims(rawToken, mapClaims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
@@ -201,7 +221,7 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 	roleStr, _ := mapClaims["role"].(string)
 	role := Role(roleStr)
 	if role != RoleAdmin && role != RoleOperator && role != RoleViewer {
-		role = RoleOperator
+		role = RoleViewer
 	}
 	actor := email
 	if actor == "" {
@@ -216,17 +236,58 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 	}, nil
 }
 
-func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	a.jwksMu.Lock()
-	defer a.jwksMu.Unlock()
+func validateOIDCEndpointURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid OIDC URL %q: %w", rawURL, err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("OIDC URL %q missing host", rawURL)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("insecure http OIDC URL %q is only permitted for loopback addresses", rawURL)
+	default:
+		return fmt.Errorf("unsupported OIDC URL scheme %q", u.Scheme)
+	}
+}
 
-	if time.Now().Before(a.jwksExp) {
-		if k, ok := a.jwksCache[kid]; ok {
+func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	now := time.Now()
+	a.jwksMu.Lock()
+	if now.Before(a.jwksExp) {
+		if kid != "" {
+			if k, ok := a.jwksCache[kid]; ok {
+				a.jwksMu.Unlock()
+				return k, nil
+			}
+		} else if a.jwksFirstKey != nil {
+			k := a.jwksFirstKey
+			a.jwksMu.Unlock()
 			return k, nil
 		}
 	}
+	if !a.jwksLastRefresh.IsZero() && now.Sub(a.jwksLastRefresh) < a.cfg.JWKSCooldown {
+		a.jwksMu.Unlock()
+		return nil, fmt.Errorf("jwks key %q not found (refresh cooldown active)", kid)
+	}
+	// Record refresh attempt before releasing lock to rate-limit unknown-kid refresh storms.
+	a.jwksLastRefresh = now
+	a.jwksMu.Unlock()
 
 	discoURL := strings.TrimRight(a.cfg.OIDCIssuerURL, "/") + "/.well-known/openid-configuration"
+	if err := validateOIDCEndpointURL(discoURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoURL, nil)
 	if err != nil {
 		return nil, err
@@ -242,8 +303,11 @@ func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*r
 	var disco struct {
 		JWKSURI string `json:"jwks_uri"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&disco); err != nil || disco.JWKSURI == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOIDCResponseBody)).Decode(&disco); err != nil || disco.JWKSURI == "" {
 		return nil, errors.New("invalid oidc discovery document")
+	}
+	if err := validateOIDCEndpointURL(disco.JWKSURI); err != nil {
+		return nil, fmt.Errorf("invalid jwks_uri: %w", err)
 	}
 
 	jreq, err := http.NewRequestWithContext(ctx, http.MethodGet, disco.JWKSURI, nil)
@@ -255,6 +319,9 @@ func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*r
 		return nil, fmt.Errorf("fetch jwks: %w", err)
 	}
 	defer jresp.Body.Close()
+	if jresp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("jwks fetch status %d", jresp.StatusCode)
+	}
 
 	var jwks struct {
 		Keys []struct {
@@ -264,7 +331,7 @@ func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*r
 			E   string `json:"e"`
 		} `json:"keys"`
 	}
-	if err := json.NewDecoder(jresp.Body).Decode(&jwks); err != nil {
+	if err := json.NewDecoder(io.LimitReader(jresp.Body, maxOIDCResponseBody)).Decode(&jwks); err != nil {
 		return nil, fmt.Errorf("decode jwks: %w", err)
 	}
 
@@ -276,24 +343,38 @@ func (a *Authenticator) lookupOIDCPublicKey(ctx context.Context, kid string) (*r
 		}
 		nb, err1 := base64.RawURLEncoding.DecodeString(k.N)
 		eb, err2 := base64.RawURLEncoding.DecodeString(k.E)
-		if err1 != nil || err2 != nil {
+		if err1 != nil || err2 != nil || len(nb) == 0 || len(eb) == 0 || len(eb) > 8 {
 			continue
 		}
-		eInt := 0
-		for _, b := range eb {
-			eInt = eInt<<8 + int(b)
+		eBig := new(big.Int).SetBytes(eb)
+		if !eBig.IsInt64() {
+			continue
+		}
+		eVal := eBig.Int64()
+		if eVal < 3 || eVal > int64(^uint(0)>>1) {
+			continue
+		}
+		nBig := new(big.Int).SetBytes(nb)
+		if nBig.BitLen() < 2048 {
+			continue
 		}
 		pub := &rsa.PublicKey{
-			N: new(big.Int).SetBytes(nb),
-			E: eInt,
+			N: nBig,
+			E: int(eVal),
 		}
 		newCache[k.Kid] = pub
 		if firstKey == nil {
 			firstKey = pub
 		}
 	}
+
+	a.jwksMu.Lock()
 	a.jwksCache = newCache
+	a.jwksFirstKey = firstKey
 	a.jwksExp = time.Now().Add(10 * time.Minute)
+	a.jwksLastRefresh = time.Now()
+	a.jwksMu.Unlock()
+
 	if k, ok := newCache[kid]; ok {
 		return k, nil
 	}

@@ -58,7 +58,22 @@ func TestGuardrailsV1Evaluation(t *testing.T) {
 		t.Fatalf("expected replica delta 8 to be denied, got %+v", decScale)
 	}
 
-	// 4. V1 safety clamp: even if an auto-git policy were evaluated, V1 clamps to propose
+	// 4. Blast radius MaxNamespaces exceeded -> denied
+	decNS := eng.Evaluate(policies, CandidateAction{
+		ClusterID:      "cls-1",
+		SignalType:     "HighSaturation",
+		Action:         "scale-replicas",
+		Namespace:      "payments",
+		NamespaceCount: 2, // exceeds MaxNamespaces=1
+		ResourceKind:   "Deployment",
+		ResourceName:   "checkout-api",
+		Severity:       domain.SeverityMedium,
+	}, now)
+	if decNS.Effect != domain.PolicyEffectDeny {
+		t.Fatalf("expected namespace count 2 to be denied by MaxNamespaces=1, got %+v", decNS)
+	}
+
+	// 5. V1 safety clamp: even if an auto-git policy were evaluated, V1 clamps to propose
 	autoPol := domain.GuardrailPolicy{
 		ID:        "pol-auto",
 		Name:      "legacy-auto",
@@ -79,5 +94,64 @@ func TestGuardrailsV1Evaluation(t *testing.T) {
 	}, now)
 	if decClamp.Effect != domain.PolicyEffectPropose {
 		t.Fatalf("expected V1 engine to clamp auto-git to propose, got %+v", decClamp)
+	}
+}
+
+func TestGuardrailPolicyValidationHardening(t *testing.T) {
+	invalidCases := []struct {
+		name string
+		pol  domain.GuardrailPolicy
+	}{
+		{
+			name: "label-selector without labels",
+			pol: domain.GuardrailPolicy{
+				Name:   "empty-labels",
+				Scope:  domain.PolicyScopeLabelSelector,
+				Effect: domain.PolicyEffectDeny,
+			},
+		},
+		{
+			name: "negative priority",
+			pol: domain.GuardrailPolicy{
+				Name:     "neg-prio",
+				Scope:    domain.PolicyScopeGlobal,
+				Priority: -5,
+				Effect:   domain.PolicyEffectPropose,
+			},
+		},
+		{
+			name: "negative constraint",
+			pol: domain.GuardrailPolicy{
+				Name:        "neg-constraint",
+				Scope:       domain.PolicyScopeGlobal,
+				Effect:      domain.PolicyEffectPropose,
+				Constraints: domain.PolicyConstraints{MaxNamespaces: -1},
+			},
+		},
+		{
+			name: "partial time window",
+			pol: domain.GuardrailPolicy{
+				Name:        "partial-window",
+				Scope:       domain.PolicyScopeGlobal,
+				Effect:      domain.PolicyEffectPropose,
+				Constraints: domain.PolicyConstraints{AllowedStartUTC: "09:00"},
+			},
+		},
+		{
+			name: "invalid HH:MM",
+			pol: domain.GuardrailPolicy{
+				Name:        "bad-hhmm",
+				Scope:       domain.PolicyScopeGlobal,
+				Effect:      domain.PolicyEffectPropose,
+				Constraints: domain.PolicyConstraints{AllowedStartUTC: "25:00", AllowedEndUTC: "17:00"},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.pol.ValidateV1(); err == nil {
+				t.Fatalf("expected ValidateV1 error for %s", tc.name)
+			}
+		})
 	}
 }

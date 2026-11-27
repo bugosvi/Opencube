@@ -4,27 +4,65 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/bugosvi/Opencube/internal/domain"
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	BearerToken string
-	HTTPClient  *http.Client
+	BearerToken       string
+	AllowedServerURLs []string
+	HTTPClient        *http.Client
 }
 
 type Adapter struct {
-	cfg Config
+	cfg            Config
+	allowedOrigins map[string]struct{}
 }
 
 func NewAdapter(cfg Config) *Adapter {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Adapter{cfg: cfg}
+	allowed := make(map[string]struct{})
+	for _, raw := range cfg.AllowedServerURLs {
+		if orig := normalizeOrigin(raw); orig != "" {
+			allowed[orig] = struct{}{}
+		}
+	}
+	return &Adapter{
+		cfg:            cfg,
+		allowedOrigins: allowed,
+	}
+}
+
+func normalizeOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return scheme + "://" + strings.ToLower(u.Host)
+}
+
+func (a *Adapter) canSendToken(serverURL string) bool {
+	if a.cfg.BearerToken == "" || len(a.allowedOrigins) == 0 {
+		return false
+	}
+	orig := normalizeOrigin(serverURL)
+	if orig == "" {
+		return false
+	}
+	_, ok := a.allowedOrigins[orig]
+	return ok
 }
 
 type SyncSnapshot struct {
@@ -34,56 +72,76 @@ type SyncSnapshot struct {
 	Summary       string `json:"summary"`
 }
 
-// RefreshStatus queries an existing BYO Argo CD API when ServerURL is reachable, or returns current declarative state.
+// RefreshStatus queries an existing BYO Argo CD API when ServerURL is configured,
+// returning real errors on failure rather than fabricating a Synced state.
+// When ServerURL is empty, it reports Pending/Unknown awaiting asynchronous Git reconciliation.
 func (a *Adapter) RefreshStatus(ctx context.Context, binding *domain.ArgoBinding, expectedRevision string) (*SyncSnapshot, error) {
 	if binding == nil {
 		return nil, fmt.Errorf("missing argo binding")
 	}
 
-	// Live BYO / Hub-managed Argo CD HTTP API path
-	if strings.HasPrefix(binding.ServerURL, "http://") || strings.HasPrefix(binding.ServerURL, "https://") {
+	serverURL := strings.TrimSpace(binding.ServerURL)
+	if serverURL != "" {
+		if err := domain.ValidateHTTPURL(serverURL); err != nil {
+			return nil, fmt.Errorf("invalid argo server_url: %w", err)
+		}
+		if strings.TrimSpace(binding.ApplicationName) == "" {
+			return nil, fmt.Errorf("missing argo application_name")
+		}
 		apiURL := fmt.Sprintf("%s/api/v1/applications/%s?refresh=normal",
-			strings.TrimRight(binding.ServerURL, "/"),
-			binding.ApplicationName,
+			strings.TrimRight(serverURL, "/"),
+			url.PathEscape(binding.ApplicationName),
 		)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-		if err == nil {
-			if a.cfg.BearerToken != "" {
-				req.Header.Set("Authorization", "Bearer "+a.cfg.BearerToken)
-			}
-			resp, doErr := a.cfg.HTTPClient.Do(req)
-			if doErr == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					var appResp struct {
-						Status struct {
-							Sync struct {
-								Status   string `json:"status"`
-								Revision string `json:"revision"`
-							} `json:"sync"`
-							Health struct {
-								Status string `json:"status"`
-							} `json:"health"`
-						} `json:"status"`
-					}
-					if json.NewDecoder(resp.Body).Decode(&appResp) == nil && appResp.Status.Sync.Status != "" {
-						shortRev := appResp.Status.Sync.Revision
-						if len(shortRev) > 12 {
-							shortRev = shortRev[:12]
-						}
-						return &SyncSnapshot{
-							SyncStatus:    appResp.Status.Sync.Status,
-							HealthStatus:  appResp.Status.Health.Status,
-							LastSyncedRev: appResp.Status.Sync.Revision,
-							Summary:       fmt.Sprintf("Argo CD Application %q reconciled: %s / %s @ %s", binding.ApplicationName, appResp.Status.Sync.Status, appResp.Status.Health.Status, shortRev),
-						}, nil
-					}
-				}
-			}
+		if err != nil {
+			return nil, fmt.Errorf("build argo request: %w", err)
 		}
+		if a.canSendToken(serverURL) {
+			req.Header.Set("Authorization", "Bearer "+a.cfg.BearerToken)
+		}
+		resp, err := a.cfg.HTTPClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("query argo server: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return nil, fmt.Errorf("argo server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		}
+		var appResp struct {
+			Status struct {
+				Sync struct {
+					Status   string `json:"status"`
+					Revision string `json:"revision"`
+				} `json:"sync"`
+				Health struct {
+					Status string `json:"status"`
+				} `json:"health"`
+			} `json:"status"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&appResp); err != nil {
+			return nil, fmt.Errorf("decode argo response: %w", err)
+		}
+		if appResp.Status.Sync.Status == "" {
+			return nil, fmt.Errorf("argo response missing status.sync.status for application %q", binding.ApplicationName)
+		}
+		healthStatus := appResp.Status.Health.Status
+		if healthStatus == "" {
+			healthStatus = "Unknown"
+		}
+		shortRev := appResp.Status.Sync.Revision
+		if len(shortRev) > 12 {
+			shortRev = shortRev[:12]
+		}
+		return &SyncSnapshot{
+			SyncStatus:    appResp.Status.Sync.Status,
+			HealthStatus:  healthStatus,
+			LastSyncedRev: appResp.Status.Sync.Revision,
+			Summary:       fmt.Sprintf("Argo CD Application %q reconciled: %s / %s @ %s", binding.ApplicationName, appResp.Status.Sync.Status, healthStatus, shortRev),
+		}, nil
 	}
 
-	// Declarative reconcile state when Argo CD is reconciling asynchronously via Git polling/webhook
+	// No live Argo CD API configured: report honest Pending/Unknown state awaiting asynchronous Git polling/webhook.
 	rev := expectedRevision
 	if rev == "" {
 		rev = binding.LastSyncedRev
@@ -92,19 +150,20 @@ func (a *Adapter) RefreshStatus(ctx context.Context, binding *domain.ArgoBinding
 	if len(shortRev) > 12 {
 		shortRev = shortRev[:12]
 	}
-	summary := fmt.Sprintf("Argo CD Application %q (%s) synced desired state from Git", binding.ApplicationName, binding.Mode)
+	summary := fmt.Sprintf("Argo CD Application %q (%s) pending asynchronous Git reconciliation (no live Argo server configured)", binding.ApplicationName, binding.Mode)
 	if shortRev != "" {
-		summary = fmt.Sprintf("Argo CD Application %q (%s) synced desired state @ %s", binding.ApplicationName, binding.Mode, shortRev)
+		summary = fmt.Sprintf("Argo CD Application %q (%s) pending asynchronous Git reconciliation @ %s (no live Argo server configured)", binding.ApplicationName, binding.Mode, shortRev)
 	}
 	return &SyncSnapshot{
-		SyncStatus:    "Synced",
-		HealthStatus:  "Healthy",
+		SyncStatus:    "Pending",
+		HealthStatus:  "Unknown",
 		LastSyncedRev: rev,
 		Summary:       summary,
 	}, nil
 }
 
-// RenderOnboardingManifests produces declarative Argo CD AppProject + Application manifests for an imported cluster.
+// RenderOnboardingManifests produces declarative Argo CD AppProject + Application manifests for an imported cluster
+// using structured YAML marshaling to prevent YAML injection.
 func RenderOnboardingManifests(cluster *domain.Cluster, gitBinding *domain.GitBinding, argoBinding *domain.ArgoBinding) string {
 	destServer := cluster.APIServerURL
 	if destServer == "" {
@@ -118,37 +177,68 @@ func RenderOnboardingManifests(cluster *domain.Cluster, gitBinding *domain.GitBi
 	if appName == "" {
 		appName = cluster.Name + "-workloads"
 	}
-	return fmt.Sprintf(`apiVersion: argoproj.io/v1alpha1
-kind: AppProject
-metadata:
-  name: %s
-  namespace: argocd
-spec:
-  description: OpenCube GitOps boundary for cluster %s
-  sourceRepos:
-    - %s
-  destinations:
-    - namespace: '*'
-      server: %s
----
-apiVersion: argoproj.io/v1alpha1
-kind: Application
-metadata:
-  name: %s
-  namespace: argocd
-  labels:
-    opencube.io/cluster-id: %s
-spec:
-  project: %s
-  source:
-    repoURL: %s
-    targetRevision: %s
-    path: %s
-  destination:
-    server: %s
-  syncPolicy:
-    automated:
-      prune: false
-      selfHeal: true
-`, project, cluster.Name, gitBinding.RepoURL, destServer, appName, cluster.ID, project, gitBinding.RepoURL, gitBinding.BaseBranch, gitBinding.ManifestRoot, destServer)
+
+	appProject := map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "AppProject",
+		"metadata": map[string]any{
+			"name":      project,
+			"namespace": "argocd",
+		},
+		"spec": map[string]any{
+			"description": fmt.Sprintf("OpenCube GitOps boundary for cluster %s", cluster.Name),
+			"sourceRepos": []string{gitBinding.RepoURL},
+			"destinations": []map[string]any{
+				{
+					"namespace": "*",
+					"server":    destServer,
+				},
+			},
+		},
+	}
+
+	application := map[string]any{
+		"apiVersion": "argoproj.io/v1alpha1",
+		"kind":       "Application",
+		"metadata": map[string]any{
+			"name":      appName,
+			"namespace": "argocd",
+			"labels": map[string]string{
+				"opencube.io/cluster-id": cluster.ID,
+			},
+		},
+		"spec": map[string]any{
+			"project": project,
+			"source": map[string]any{
+				"repoURL":        gitBinding.RepoURL,
+				"targetRevision": gitBinding.BaseBranch,
+				"path":           gitBinding.ManifestRoot,
+			},
+			"destination": map[string]any{
+				"server": destServer,
+			},
+			"syncPolicy": map[string]any{
+				"automated": map[string]any{
+					"prune":    false,
+					"selfHeal": true,
+				},
+			},
+		},
+	}
+
+	return marshalMultiDocYAML(appProject, application)
+}
+
+func marshalMultiDocYAML(docs ...any) string {
+	var parts []string
+	for _, doc := range docs {
+		var sb strings.Builder
+		enc := yaml.NewEncoder(&sb)
+		enc.SetIndent(2)
+		if err := enc.Encode(doc); err == nil {
+			_ = enc.Close()
+			parts = append(parts, strings.TrimRight(sb.String(), "\n"))
+		}
+	}
+	return strings.Join(parts, "\n---\n") + "\n"
 }

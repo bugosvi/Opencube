@@ -10,3 +10,4 @@
 
 # Frontend dependencies (ui/dist is tracked for Go embed)
 ui/node_modules/
+*.tsbuildinfo
