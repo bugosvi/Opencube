@@ -1,6 +1,6 @@
 # OpenCube Architecture Design
 
-**Status:** Draft for review  
+**Status:** Approved — V1 in implementation  
 **Date:** 2026-11-25  
 **Scope:** Full product vision (implementation is phased: V1 → V2 → V3)
 
@@ -434,6 +434,6 @@ These are detailed in implementation plans, not required to accept this architec
 - [x] Guardrails and Hub/onboarding approved  
 - [x] Surfaces approved  
 - [x] Phased roadmap (V1/V2/V3) approved  
-- [ ] This written spec reviewed for implementation planning  
+- [x] This written spec reviewed for implementation planning  
 
 **Next step after approval:** write the V1 implementation plan (`writing-plans`), then implement V1 only.
