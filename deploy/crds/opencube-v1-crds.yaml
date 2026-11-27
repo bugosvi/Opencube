@@ -1,0 +1,171 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: guardrailpolicies.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: GuardrailPolicy
+    listKind: GuardrailPolicyList
+    plural: guardrailpolicies
+    singular: guardrailpolicy
+    shortNames: ["ocgp"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["scope", "effect"]
+              properties:
+                description:
+                  type: string
+                scope:
+                  type: string
+                  enum: ["global", "cluster", "namespace", "label-selector"]
+                cluster_id:
+                  type: string
+                namespace:
+                  type: string
+                priority:
+                  type: integer
+                  default: 100
+                effect:
+                  type: string
+                  description: "V1 permits deny and propose only (auto-git deferred to V2)"
+                  enum: ["deny", "propose"]
+                match:
+                  type: object
+                  properties:
+                    signals:
+                      type: array
+                      items: { type: string }
+                    actions:
+                      type: array
+                      items: { type: string }
+                    resources:
+                      type: array
+                      items: { type: string }
+                    severities:
+                      type: array
+                      items: { type: string }
+                    namespaces:
+                      type: array
+                      items: { type: string }
+                constraints:
+                  type: object
+                  properties:
+                    max_replica_delta:
+                      type: integer
+                    max_namespaces:
+                      type: integer
+                    required_reviewers:
+                      type: integer
+                    allowlisted_namespaces:
+                      type: array
+                      items: { type: string }
+                    allowed_start_utc:
+                      type: string
+                    allowed_end_utc:
+                      type: string
+                escalation:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterregistrations.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: ClusterRegistration
+    listKind: ClusterRegistrationList
+    plural: clusterregistrations
+    singular: clusterregistration
+    shortNames: ["occr"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["distribution", "git_topology", "repo_url"]
+              properties:
+                distribution:
+                  type: string
+                environment:
+                  type: string
+                onboarding_path:
+                  type: string
+                  enum: ["import"]
+                git_provider:
+                  type: string
+                  enum: ["github", "gitlab", "local"]
+                git_topology:
+                  type: string
+                  enum: ["repo-per-cluster", "mono-repo", "hub-of-hubs"]
+                repo_url:
+                  type: string
+                base_branch:
+                  type: string
+                argo_mode:
+                  type: string
+                  enum: ["byo", "hub-managed"]
+                argo_application:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: proposals.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: Proposal
+    listKind: ProposalList
+    plural: proposals
+    singular: proposal
+    shortNames: ["ocpr"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                cluster_id: { type: string }
+                rule_id: { type: string }
+                action: { type: string }
+                namespace: { type: string }
+                resource_kind: { type: string }
+                resource_name: { type: string }
+                severity: { type: string }
+                file_path: { type: string }
+                unified_diff: { type: string }
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: ["proposed", "denied", "approved", "synced", "rejected", "failed"]
+                policy_id: { type: string }
+                effect: { type: string }
+                pr_url: { type: string }
+                argo_sync_result: { type: string }

@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opencube-agent
+  namespace: opencube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: opencube-agent-least-privilege
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "pods", "events", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["opencube.io"]
+    resources: ["proposals", "guardrailpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: opencube-agent-least-privilege
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: opencube-agent-least-privilege
+subjects:
+  - kind: ServiceAccount
+    name: opencube-agent
+    namespace: opencube-system

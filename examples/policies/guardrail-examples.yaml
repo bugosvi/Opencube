@@ -1,0 +1,26 @@
+apiVersion: opencube.io/v1alpha1
+kind: GuardrailPolicy
+metadata:
+  name: prod-strict-propose
+spec:
+  description: Require 2 human SRE reviewers on production proposals and cap replica scale-outs at +2
+  scope: global
+  priority: 200
+  effect: propose
+  constraints:
+    max_replica_delta: 2
+    max_namespaces: 1
+    required_reviewers: 2
+  escalation: page-sre-oncall
+---
+apiVersion: opencube.io/v1alpha1
+kind: GuardrailPolicy
+metadata:
+  name: deny-pci-cardholder-ns
+  namespace: pci-cardholder
+spec:
+  description: Block all automated agent proposals targeting regulated PCI cardholder workloads
+  scope: namespace
+  namespace: pci-cardholder
+  priority: 500
+  effect: deny
