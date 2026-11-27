@@ -1,12 +1,12 @@
-# Binaries & build outputs
-bin/
-opencube
-opencube-hub
-opencube-agent
+# Root binaries & local runtime data
+/bin/
+/opencube
+/opencube-hub
+/opencube-agent
 *.db
 *.db-shm
 *.db-wal
-opencube-gitops-repos/
+/opencube-gitops-repos/
 
-# Frontend dependencies (ui/dist is tracked/built for Go embed)
+# Frontend dependencies (ui/dist is tracked for Go embed)
 ui/node_modules/
