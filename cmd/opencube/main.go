@@ -368,35 +368,52 @@ func newPolicyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var pol domain.GuardrailPolicy
-			// Support both Kubernetes CRD-style (spec nested) and flat GuardrailPolicy YAML/JSON
-			var crd struct {
-				Metadata struct {
-					Name      string `yaml:"name" json:"name"`
-					Namespace string `yaml:"namespace" json:"namespace"`
-				} `yaml:"metadata" json:"metadata"`
-				Spec *domain.GuardrailPolicy `yaml:"spec" json:"spec"`
-			}
-			if err := yaml.Unmarshal(raw, &crd); err == nil && crd.Spec != nil && crd.Spec.Effect != "" {
-				pol = *crd.Spec
-				if pol.Name == "" {
-					pol.Name = crd.Metadata.Name
+			dec := yaml.NewDecoder(bytes.NewReader(raw))
+			var applied []domain.GuardrailPolicy
+			for {
+				var node yaml.Node
+				err := dec.Decode(&node)
+				if err == io.EOF {
+					break
 				}
-				if pol.Namespace == "" && crd.Metadata.Namespace != "" {
-					pol.Namespace = crd.Metadata.Namespace
+				if err != nil {
+					return fmt.Errorf("parse policy file: %w", err)
 				}
-			} else if err := yaml.Unmarshal(raw, &pol); err != nil {
-				return fmt.Errorf("parse policy file: %w", err)
-			}
+				if node.Kind == 0 {
+					continue
+				}
+				var pol domain.GuardrailPolicy
+				var crd struct {
+					Metadata struct {
+						Name      string `yaml:"name" json:"name"`
+						Namespace string `yaml:"namespace" json:"namespace"`
+					} `yaml:"metadata" json:"metadata"`
+					Spec *domain.GuardrailPolicy `yaml:"spec" json:"spec"`
+				}
+				if err := node.Decode(&crd); err == nil && crd.Spec != nil && crd.Spec.Effect != "" {
+					pol = *crd.Spec
+					if pol.Name == "" {
+						pol.Name = crd.Metadata.Name
+					}
+					if pol.Namespace == "" && crd.Metadata.Namespace != "" {
+						pol.Namespace = crd.Metadata.Namespace
+					}
+				} else if err := node.Decode(&pol); err != nil {
+					return fmt.Errorf("decode policy document: %w", err)
+				}
 
-			var saved domain.GuardrailPolicy
-			if err := apiCall(http.MethodPost, "/api/v1/policies", pol, &saved); err != nil {
-				return err
+				var saved domain.GuardrailPolicy
+				if err := apiCall(http.MethodPost, "/api/v1/policies", pol, &saved); err != nil {
+					return err
+				}
+				applied = append(applied, saved)
+				if !flagJSON {
+					fmt.Printf("Applied GuardrailPolicy %s (%s) scope=%s effect=%s priority=%d\n", saved.Name, saved.ID, saved.Scope, saved.Effect, saved.Priority)
+				}
 			}
 			if flagJSON {
-				return printJSON(saved)
+				return printJSON(applied)
 			}
-			fmt.Printf("Applied GuardrailPolicy %s (%s) scope=%s effect=%s priority=%d\n", saved.Name, saved.ID, saved.Scope, saved.Effect, saved.Priority)
 			return nil
 		},
 	}
