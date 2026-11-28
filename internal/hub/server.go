@@ -54,7 +54,7 @@ type Config struct {
 	PublicHubURL       string
 	AgentImage         string
 	CORSAllowedOrigins []string
-	Store              *store.Store
+	Store              store.Store
 	Auth               *auth.Authenticator
 	Guardrails         *guardrails.Engine
 	Rules              *rules.Engine

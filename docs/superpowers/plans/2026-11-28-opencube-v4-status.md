@@ -2,9 +2,9 @@
 
 **Branch:** `cursor/opencube-v4-production-3789`  
 **Plan:** [`2026-11-28-opencube-v4-production-autonomy-plan.md`](2026-11-28-opencube-v4-production-autonomy-plan.md)  
-**Updated:** 2026-11-28 (Asia/Jerusalem)
+**Updated:** 2026-11-28 ~14:30 Asia/Jerusalem
 
-> Gemini Carbon authored the full 4-track plan. Gemini Neon executed **Track 1 fully** and **Track 2 largely**. Tracks 3–4 and remaining Track 2 dedicated tests are **not finished yet**. This document is the authoritative remaining-work checklist.
+> Authoritative remaining-work checklist. Implementation paused on user request — push status + unfinished scope only.
 
 ---
 
@@ -13,60 +13,47 @@
 | Track | Scope | Status |
 |-------|-------|--------|
 | **Plan (Carbon)** | Full V4 architecture & implementation plan | ✅ Done |
-| **Track 1 (Neon)** | Live K8s Agent Reverse Tunnel + SSE Streaming Explorer | ✅ Done (code + race tests green) |
-| **Track 2 (Neon)** | Tool-calling RCA + Helm/Kustomize + Runbooks + Auto-Rollback | 🟡 Mostly done (core code landed; dedicated Track 2 E2E/unit suites incomplete) |
-| **Track 3** | Store interface + Postgres + OIDC PKCE + ChatOps + UI upgrades | ❌ Not started |
+| **Track 1** | Live K8s Agent Reverse Tunnel + SSE Streaming Explorer | ✅ Done (code + race tests green) |
+| **Track 2** | Tool-calling RCA + Helm/Kustomize + Runbooks + Auto-Rollback | ✅ Done (core + dedicated tests landed in `2515c0f`) |
+| **Track 3** | Store interface + Postgres + OIDC PKCE + ChatOps + UI upgrades | 🟡 Started only (Store interface extract WIP) — **not finished** |
 | **Track 4** | Prometheus `/metrics` + Dockerfiles + Helm Chart + GitHub Actions CI | ❌ Not started |
-| **Full V4 review / fix / push of completed product** | Neon security review of entire V4 surface | ⏸ Pending after Tracks 2–4 completion |
+| **Full V4 review / fix / ship** | Security review of entire V4 surface + demo redeploy | ⏸ Not started |
 
 ---
 
 ## ✅ Done — Track 1 (Live Tunnel & Streaming Explorer)
 
-Shipped and verified with `go test -count=1 -race` on `internal/tunnel`, `internal/agent`, `internal/hub`:
-
-- `internal/tunnel/broker.go` + `broker_test.go` — outbound-only reverse tunnel broker, cross-cluster forgery rejection, session superseding, timeouts
-- `internal/agent/tunnel_client.go` + `tunnel_client_test.go` — real K8s API proxy (`list_*`, `pod_logs`, guarded `pod_exec`), reconnect backoff, agent-side allowlist defense-in-depth
-- `internal/hub/tunnel_handlers.go` + `sse.go` + `tunnel_e2e_test.go` — agent SSE tunnel endpoints, tenant-scoped `/api/v1/stream/events`, `/logs/stream` (Bearer-only; query-token rejected)
-- Explorer live routing: `X-OpenCube-Data-Source: live-tunnel` with graceful `gitops-projection` fallback; Hub Guardrails **deny** never dispatched over tunnel
-- Agent flags: `--enable-tunnel` (default true when not `--once`)
+- `internal/tunnel/*` — outbound reverse tunnel broker
+- `internal/agent/tunnel_client*` — K8s API proxy + reconnect
+- `internal/hub/tunnel_*`, `sse.go`, explorer live routing (`X-OpenCube-Data-Source: live-tunnel`)
+- Guardrails **deny** never dispatched over tunnel; SSE Bearer-only (no `?token=`)
 
 ---
 
-## 🟡 Partial — Track 2 (Agentic Autonomy)
+## ✅ Done — Track 2 (Agentic Autonomy)
 
-### Implemented (present in tree, existing packages still pass race tests)
-
-- `internal/llm/investigator.go` — bounded tool-calling RCA loop (`ToolExecutor`, `ToolTrace`, allowed tools, fallbacks)
-- `internal/hub/rca_tools.go` — Hub read-only RCA tools (`get_pod_logs`, `get_workload_manifest`, `get_recent_git_commits`, `get_cluster_events`) with secret scrubbing + size caps
-- `internal/gitbridge/patchers.go` — Helm/Kustomize/plain layout detection, structured patchers, `ValidateManifestDryRun` (blocks `privileged` / `hostNetwork` / etc.)
-- `internal/gitbridge/bridge.go` — `RevertProposalMerge` / recent commits support wired for rollback + RCA tools
-- `internal/domain/models.go` — `RCAToolStep`/`ToolTrace`, `rolled_back` proposal status + soak/rollback fields, `Runbook` model + signature helpers
-- `internal/store/sqlite.go` — `runbooks` table, soak queries (`FindActiveSoakingProposals`), rollback claim helpers
-- `internal/hub/runbook_handlers.go` + CLI `opencube runbook apply|list|get|delete`
-- `internal/hub/verify_rollback.go` — soak window stamping, auto-rollback on recurring high/critical signals, verify/rollback handlers
-- `deploy/crds/opencube-v1-crds.yaml` — Runbook CRD additions
-
-### Still unfinished for Track 2
-
-- Dedicated `internal/gitbridge/patchers_test.go` (Helm/Kustomize dry-run + `git revert -m 1` cases)
-- Expanded `internal/llm/investigator_test.go` cases for multi-turn tool loop / maxToolTurns / unsupported-tools fallback
-- Dedicated Hub E2E suite (plan name: `server_v4_autonomy_test.go` / Track 2 E2E) covering:
-  - signed vs tampered custom Runbook → `SignedRunbook` / downgrade to `propose`
-  - tool-calling RCA E2E against Hub `ToolExecutor`
-  - closed-loop `auto-git` merge → soak regression → real `git revert` + `proposal.auto_rolled_back` audit
-- Final Neon Track 2 security/code review pass after those tests land
+- Tool-calling RCA (`internal/llm/investigator.go`, Hub `rca_tools.go`)
+- Helm/Kustomize patchers + dry-run (`internal/gitbridge/patchers.go`)
+- Signed Runbooks API/CLI/CRD + soak auto-rollback (`verify_rollback.go`)
+- Tests: `investigator_tools_test.go`, `patchers_test.go`, `server_v4_autonomy_test.go`
 
 ---
 
-## ❌ Not Started — Track 3
+## 🟡 Partial / Unfinished — Track 3
 
-Per plan §Track 3, still missing:
+### Landed as WIP (this push)
 
-- `internal/store/interface.go` — extract `store.Store` interface
-- `internal/store/postgres.go` — `PostgresStore` (`pgx/v5/stdlib`), `$1` rebinding, immutable audit triggers
-- `internal/auth/pkce.go` + OIDC PKCE Hub handlers (`/api/v1/auth/oidc/{config,login,callback,exchange}`)
-- `internal/notify/chatops.go` — Slack / Teams / Generic webhook ChatOps (SSRF-hardened)
+- `internal/store/interface.go` — `store.Store` interface extracted
+- `internal/store/sqlite.go` — renamed to `SQLiteStore` implementing the interface
+- `internal/store/rebind.go` + `rebind_test.go` — `?` → `$n` helper for Postgres
+- `internal/hub/server.go` — `Config.Store` typed as `store.Store`
+
+### Still not implemented
+
+- `internal/store/postgres.go` — full `PostgresStore` (`pgx/v5/stdlib`), DDL, audit immutability triggers, SQLSTATE 23505 mapping, Hub `--db-driver=postgres`
+- `internal/auth/pkce.go` + Hub OIDC handlers (`/api/v1/auth/oidc/{config,login,callback,exchange}`)
+- Accept Hub `oidc-pkce` session tokens when `EnableDevOIDC=false`
+- `internal/notify/chatops.go` — Slack / Teams / Generic webhooks (SSRF-hardened)
 - UI upgrades:
   - Live Follow Logs SSE in `PodDrawer.tsx`
   - Live Tunnel vs GitOps Projection badges
@@ -74,34 +61,29 @@ Per plan §Track 3, still missing:
   - Runbooks management view
   - Proposal Verify/Rollback controls
   - SSO OIDC PKCE login button
+- Track 3 E2E (`server_v4_enterprise_test.go`)
 
 ---
 
 ## ❌ Not Started — Track 4
 
-Per plan §Track 4, still missing:
-
-- `internal/telemetry/metrics.go` — Prometheus `/metrics`
-- `Dockerfile.hub` + `Dockerfile.agent` (+ `.dockerignore`)
-- `charts/opencube/` Helm chart
-- `.github/workflows/ci.yml` — race tests, UI build, Docker/Helm checks, `kind` smoke
-
----
-
-## Suggested Next Execution Order
-
-1. Finish Track 2 remaining tests + Neon review/fix for Tracks 1–2  
-2. Implement Track 3 (store/OIDC/ChatOps/UI)  
-3. Implement Track 4 (packaging/CI/metrics)  
-4. Full V4 Neon review → fix → verify → push final branch / open PR to `main`
+- `internal/telemetry/metrics.go` — Prometheus `/metrics` (0.0.4)
+- `Dockerfile.hub` + `Dockerfile.agent` + `.dockerignore`
+- `charts/opencube/` Helm chart (incl. sqlite multi-replica fail guard)
+- `.github/workflows/ci.yml` — race tests, UI build, Docker/Helm, kind smoke
+- `packaging_v4_test.go`
 
 ---
 
-## Verification Snapshot (at push time)
+## Explicitly paused
+
+Do **not** treat this branch as a finished V4 product. Demo at `https://opencube-demo.onrender.com` remains the previously merged `v0.3.0` surface until Tracks 3–4 are completed, reviewed, and redeployed.
+
+---
+
+## Verification Snapshot (at this push)
 
 ```bash
-go test -count=1 -race ./internal/tunnel/... ./internal/agent/... ./internal/gitbridge/... ./internal/llm/... ./internal/hub/...
-# all ok
+go test -count=1 ./internal/store/ ./internal/hub/
+# ok
 ```
-
-No Track 3/4 packages exist yet. Demo at `https://opencube-demo.onrender.com` still tracks the previously merged `v0.3.0` product surface until V4 is completed and redeployed.
