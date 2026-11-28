@@ -1,6 +1,10 @@
 package domain
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -439,13 +443,14 @@ func SeverityRank(s Severity) int {
 type ProposalStatus string
 
 const (
-	ProposalStatusDenied   ProposalStatus = "denied"
-	ProposalStatusProposed ProposalStatus = "proposed"
-	ProposalStatusMerging  ProposalStatus = "merging"
-	ProposalStatusApproved ProposalStatus = "approved"
-	ProposalStatusSynced   ProposalStatus = "synced"
-	ProposalStatusRejected ProposalStatus = "rejected"
-	ProposalStatusFailed   ProposalStatus = "failed"
+	ProposalStatusDenied     ProposalStatus = "denied"
+	ProposalStatusProposed   ProposalStatus = "proposed"
+	ProposalStatusMerging    ProposalStatus = "merging"
+	ProposalStatusApproved   ProposalStatus = "approved"
+	ProposalStatusSynced     ProposalStatus = "synced"
+	ProposalStatusRejected   ProposalStatus = "rejected"
+	ProposalStatusFailed     ProposalStatus = "failed"
+	ProposalStatusRolledBack ProposalStatus = "rolled_back"
 )
 
 type CAPIClusterSpec struct {
@@ -960,14 +965,26 @@ type Signal struct {
 	ObservedAt    time.Time         `json:"observed_at" yaml:"observed_at"`
 }
 
+type RCAToolStep struct {
+	Turn          int    `json:"turn" yaml:"turn"`
+	Tool          string `json:"tool" yaml:"tool"`
+	ArgsSummary   string `json:"args_summary,omitempty" yaml:"args_summary,omitempty"`
+	OutputPreview string `json:"output_preview,omitempty" yaml:"output_preview,omitempty"`
+	OutputBytes   int    `json:"output_bytes" yaml:"output_bytes"`
+	DurationMS    int64  `json:"duration_ms" yaml:"duration_ms"`
+	Truncated     bool   `json:"truncated,omitempty" yaml:"truncated,omitempty"`
+	Error         string `json:"error,omitempty" yaml:"error,omitempty"`
+}
+
 type RCAReport struct {
-	RootCause         string    `json:"root_cause" yaml:"root_cause"`
-	Confidence        float64   `json:"confidence" yaml:"confidence"`
-	RecommendedAction string    `json:"recommended_action" yaml:"recommended_action"`
-	Summary           string    `json:"summary" yaml:"summary"`
-	Provider          string    `json:"provider" yaml:"provider"`
-	Model             string    `json:"model" yaml:"model"`
-	AnalyzedAt        time.Time `json:"analyzed_at" yaml:"analyzed_at"`
+	RootCause         string        `json:"root_cause" yaml:"root_cause"`
+	Confidence        float64       `json:"confidence" yaml:"confidence"`
+	RecommendedAction string        `json:"recommended_action" yaml:"recommended_action"`
+	Summary           string        `json:"summary" yaml:"summary"`
+	Provider          string        `json:"provider" yaml:"provider"`
+	Model             string        `json:"model" yaml:"model"`
+	AnalyzedAt        time.Time     `json:"analyzed_at" yaml:"analyzed_at"`
+	ToolTrace         []RCAToolStep `json:"tool_trace,omitempty" yaml:"tool_trace,omitempty"`
 }
 
 type Incident struct {
@@ -1026,8 +1043,284 @@ type Proposal struct {
 	MonitoringURL     string         `json:"monitoring_url,omitempty" yaml:"monitoring_url,omitempty"`
 	ArgoUIURL         string         `json:"argo_ui_url,omitempty" yaml:"argo_ui_url,omitempty"`
 	ActorID           string         `json:"actor_id" yaml:"actor_id"`
+	MergedAt          *time.Time     `json:"merged_at,omitempty" yaml:"merged_at,omitempty"`
+	SoakUntil         *time.Time     `json:"soak_until,omitempty" yaml:"soak_until,omitempty"`
+	VerifiedAt        *time.Time     `json:"verified_at,omitempty" yaml:"verified_at,omitempty"`
+	VerifiedBy        string         `json:"verified_by,omitempty" yaml:"verified_by,omitempty"`
+	RolledBackAt      *time.Time     `json:"rolled_back_at,omitempty" yaml:"rolled_back_at,omitempty"`
+	RollbackCommitSHA string         `json:"rollback_commit_sha,omitempty" yaml:"rollback_commit_sha,omitempty"`
+	RollbackPRURL     string         `json:"rollback_pr_url,omitempty" yaml:"rollback_pr_url,omitempty"`
+	RollbackReason    string         `json:"rollback_reason,omitempty" yaml:"rollback_reason,omitempty"`
 	CreatedAt         time.Time      `json:"created_at" yaml:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at" yaml:"updated_at"`
+}
+
+// Runbook defines a declarative, tenant-scoped custom remediation rule that can be
+// cryptographically signed via HMAC-SHA256 for RequireSignedRunbook enforcement.
+type Runbook struct {
+	ID                string            `json:"id" yaml:"id,omitempty"`
+	TenantID          string            `json:"tenant_id,omitempty" yaml:"tenant_id,omitempty"`
+	Name              string            `json:"name" yaml:"name"`
+	Description       string            `json:"description,omitempty" yaml:"description,omitempty"`
+	ClusterID         string            `json:"cluster_id,omitempty" yaml:"cluster_id,omitempty"`
+	SignalTypes       []string          `json:"signal_types" yaml:"signal_types"`
+	NamespacePattern  string            `json:"namespace_pattern,omitempty" yaml:"namespace_pattern,omitempty"`
+	Action            string            `json:"action" yaml:"action"`
+	PatchStrategy     string            `json:"patch_strategy,omitempty" yaml:"patch_strategy,omitempty"`
+	PatchParams       map[string]string `json:"patch_params,omitempty" yaml:"patch_params,omitempty"`
+	Confidence        float64           `json:"confidence,omitempty" yaml:"confidence,omitempty"`
+	Priority          int               `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Signature         string            `json:"signature,omitempty" yaml:"signature,omitempty"`
+	SignatureVerified bool              `json:"signature_verified" yaml:"-"`
+	Enabled           bool              `json:"enabled" yaml:"enabled"`
+	CreatedBy         string            `json:"created_by,omitempty" yaml:"created_by,omitempty"`
+	CreatedAt         time.Time         `json:"created_at" yaml:"created_at,omitempty"`
+	UpdatedAt         time.Time         `json:"updated_at" yaml:"updated_at,omitempty"`
+}
+
+var validRunbookActions = map[string]bool{
+	"rightsize-memory":      true,
+	"scale-replicas":        true,
+	"rollback-image":        true,
+	"tune-probe":            true,
+	"set-env":               true,
+	"annotate-pod-template": true,
+}
+
+var validRunbookPatchStrategies = map[string]bool{
+	"":               true,
+	"auto":           true,
+	"plain-manifest": true,
+	"helm-values":    true,
+	"kustomize":      true,
+}
+
+var sensitiveRunbookParamKeys = []string{
+	"SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY", "AUTH", "CREDENTIAL",
+}
+
+func isSensitiveRunbookEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	for _, needle := range sensitiveRunbookParamKeys {
+		if strings.Contains(upper, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rb *Runbook) Validate() error {
+	if rb == nil {
+		return errors.New("runbook is required")
+	}
+	rb.Name = strings.TrimSpace(rb.Name)
+	if err := ValidateDNS1123Subdomain(rb.Name); err != nil {
+		return fmt.Errorf("runbook name: %w", err)
+	}
+	if strings.TrimSpace(rb.TenantID) == "" {
+		rb.TenantID = DefaultTenantID
+	} else {
+		rb.TenantID = strings.ToLower(strings.TrimSpace(rb.TenantID))
+		if err := ValidateDNS1123Label(rb.TenantID); err != nil {
+			return fmt.Errorf("runbook tenant_id: %w", err)
+		}
+	}
+	rb.ClusterID = strings.TrimSpace(rb.ClusterID)
+	rb.Description = strings.TrimSpace(rb.Description)
+	if len(rb.Description) > 512 {
+		return errors.New("runbook description exceeds maximum length of 512 characters")
+	}
+
+	cleanedSignals := make([]string, 0, len(rb.SignalTypes))
+	for _, st := range rb.SignalTypes {
+		st = strings.TrimSpace(st)
+		if st == "" {
+			continue
+		}
+		if len(st) > 128 {
+			return fmt.Errorf("runbook signal_type %q exceeds 128 characters", st)
+		}
+		for _, r := range st {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("runbook signal_type %q contains control characters", st)
+			}
+		}
+		cleanedSignals = append(cleanedSignals, st)
+	}
+	if len(cleanedSignals) == 0 {
+		return errors.New("runbook signal_types must contain at least one signal type")
+	}
+	rb.SignalTypes = cleanedSignals
+
+	rb.NamespacePattern = strings.TrimSpace(rb.NamespacePattern)
+	if rb.NamespacePattern != "" {
+		if len(rb.NamespacePattern) > 128 {
+			return errors.New("runbook namespace_pattern exceeds 128 characters")
+		}
+		if strings.ContainsAny(rb.NamespacePattern, "/\\ \t\r\n") {
+			return fmt.Errorf("runbook namespace_pattern %q contains forbidden characters", rb.NamespacePattern)
+		}
+		for _, r := range rb.NamespacePattern {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("runbook namespace_pattern %q contains control characters", rb.NamespacePattern)
+			}
+		}
+		if _, err := path.Match(rb.NamespacePattern, "default"); err != nil {
+			return fmt.Errorf("invalid runbook namespace_pattern %q: %w", rb.NamespacePattern, err)
+		}
+	}
+
+	rb.Action = strings.ToLower(strings.TrimSpace(rb.Action))
+	if !validRunbookActions[rb.Action] {
+		return fmt.Errorf("unsupported runbook action %q: must be one of rightsize-memory, scale-replicas, rollback-image, tune-probe, set-env, annotate-pod-template", rb.Action)
+	}
+
+	rb.PatchStrategy = strings.ToLower(strings.TrimSpace(rb.PatchStrategy))
+	if !validRunbookPatchStrategies[rb.PatchStrategy] {
+		return fmt.Errorf("unsupported runbook patch_strategy %q: must be auto, plain-manifest, helm-values, or kustomize", rb.PatchStrategy)
+	}
+	if rb.PatchStrategy == "" {
+		rb.PatchStrategy = "auto"
+	}
+
+	if len(rb.PatchParams) > 32 {
+		return errors.New("runbook patch_params exceeds maximum of 32 entries")
+	}
+	for k, v := range rb.PatchParams {
+		tk := strings.TrimSpace(k)
+		if tk == "" || len(tk) > 128 || len(v) > 512 {
+			return fmt.Errorf("invalid runbook patch_params entry %q", k)
+		}
+		for _, r := range tk + v {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("runbook patch_params %q contains control characters", k)
+			}
+		}
+	}
+
+	if raw := strings.TrimSpace(rb.PatchParams["memory_bump_percent"]); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 10 || v > 200 {
+			return fmt.Errorf("runbook patch_params.memory_bump_percent must be an integer between 10 and 200")
+		}
+	}
+	if raw := strings.TrimSpace(rb.PatchParams["max_memory_mi"]); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 64 || v > 16384 {
+			return fmt.Errorf("runbook patch_params.max_memory_mi must be an integer between 64 and 16384")
+		}
+	}
+	if raw := strings.TrimSpace(rb.PatchParams["replica_delta"]); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v == 0 || v < -10 || v > 10 {
+			return fmt.Errorf("runbook patch_params.replica_delta must be a non-zero integer between -10 and 10")
+		}
+	}
+	if raw := strings.TrimSpace(rb.PatchParams["probe_delay_seconds"]); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 600 {
+			return fmt.Errorf("runbook patch_params.probe_delay_seconds must be an integer between 1 and 600")
+		}
+	}
+	if rb.Action == "set-env" {
+		ek := strings.TrimSpace(rb.PatchParams["env_key"])
+		if ek == "" {
+			return errors.New("runbook action 'set-env' requires patch_params.env_key")
+		}
+		if isSensitiveRunbookEnvKey(ek) {
+			return fmt.Errorf("runbook patch_params.env_key %q is forbidden: runbooks must never inject secrets or credentials", ek)
+		}
+	}
+	if rb.Action == "annotate-pod-template" {
+		if strings.TrimSpace(rb.PatchParams["annotation_key"]) == "" {
+			return errors.New("runbook action 'annotate-pod-template' requires patch_params.annotation_key")
+		}
+	}
+
+	if math.IsNaN(rb.Confidence) || math.IsInf(rb.Confidence, 0) || rb.Confidence < 0 || rb.Confidence > 1.0 {
+		return errors.New("runbook confidence must be between 0.0 and 1.0")
+	}
+	if rb.Confidence == 0 {
+		rb.Confidence = 0.90
+	}
+	if rb.Priority < 0 {
+		return errors.New("runbook priority must be >= 0")
+	}
+	if rb.Priority == 0 {
+		rb.Priority = 100
+	}
+	return nil
+}
+
+type runbookCanonicalPayload struct {
+	TenantID         string            `json:"tenant_id"`
+	Name             string            `json:"name"`
+	ClusterID        string            `json:"cluster_id,omitempty"`
+	SignalTypes      []string          `json:"signal_types"`
+	NamespacePattern string            `json:"namespace_pattern,omitempty"`
+	Action           string            `json:"action"`
+	PatchStrategy    string            `json:"patch_strategy"`
+	PatchParams      map[string]string `json:"patch_params,omitempty"`
+	Confidence       float64           `json:"confidence"`
+	Priority         int               `json:"priority"`
+}
+
+func runbookSigningBytes(rb *Runbook) []byte {
+	tid := strings.ToLower(strings.TrimSpace(rb.TenantID))
+	if tid == "" {
+		tid = DefaultTenantID
+	}
+	strat := strings.ToLower(strings.TrimSpace(rb.PatchStrategy))
+	if strat == "" {
+		strat = "auto"
+	}
+	conf := rb.Confidence
+	if conf == 0 {
+		conf = 0.90
+	}
+	prio := rb.Priority
+	if prio == 0 {
+		prio = 100
+	}
+	payload := runbookCanonicalPayload{
+		TenantID:         tid,
+		Name:             strings.TrimSpace(rb.Name),
+		ClusterID:        strings.TrimSpace(rb.ClusterID),
+		SignalTypes:      rb.SignalTypes,
+		NamespacePattern: strings.TrimSpace(rb.NamespacePattern),
+		Action:           strings.ToLower(strings.TrimSpace(rb.Action)),
+		PatchStrategy:    strat,
+		PatchParams:      rb.PatchParams,
+		Confidence:       conf,
+		Priority:         prio,
+	}
+	raw, _ := json.Marshal(payload)
+	return raw
+}
+
+// SignRunbook computes an HMAC-SHA256 signature ("hmac-sha256:<hex>") over the canonical
+// behavioral specification of a Runbook using the provided Hub signing secret.
+func SignRunbook(rb *Runbook, secret []byte) string {
+	if rb == nil || len(secret) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(runbookSigningBytes(rb))
+	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyRunbookSignature verifies rb.Signature against the canonical HMAC-SHA256 digest
+// using constant-time comparison.
+func VerifyRunbookSignature(rb *Runbook, secret []byte) bool {
+	if rb == nil || len(secret) == 0 {
+		return false
+	}
+	sig := strings.TrimSpace(rb.Signature)
+	if !strings.HasPrefix(sig, "hmac-sha256:") {
+		return false
+	}
+	expected := SignRunbook(rb, secret)
+	return hmac.Equal([]byte(expected), []byte(sig))
 }
 
 type SidecarBinding struct {

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  BookOpen,
   Boxes,
   Building2,
   ChevronLeft,
@@ -35,6 +36,7 @@ interface SidebarProps {
     proposals: number;
     incidents: number;
     policies: number;
+    runbooks: number;
     sidecars: number;
     audits: number;
     clusters: number;
@@ -71,6 +73,7 @@ export function Sidebar({
     { key: 'proposals', label: 'Proposals & PRs', icon: <GitPullRequest className="w-4 h-4" />, badge: counts.proposals },
     { key: 'incidents', label: 'Incidents & LLM RCA', icon: <Sparkles className="w-4 h-4" />, badge: counts.incidents },
     { key: 'policies', label: 'Guardrail Policies', icon: <Shield className="w-4 h-4" />, badge: counts.policies },
+    { key: 'runbooks', label: 'Custom Runbooks', icon: <BookOpen className="w-4 h-4" />, badge: counts.runbooks },
     { key: 'sidecars', label: 'Opt-In Sidecars', icon: <Eye className="w-4 h-4" />, badge: counts.sidecars },
     { key: 'audit', label: 'Audit Trail', icon: <ScrollText className="w-4 h-4" />, badge: counts.audits },
   ];
@@ -139,7 +142,7 @@ export function Sidebar({
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-semibold tracking-tight text-white">OpenCube</span>
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
-                  {overview?.version || 'v0.3.0'}
+                  {overview?.version || 'v0.4.0'}
                 </span>
               </div>
               <div className="text-[10px] text-slate-400 uppercase tracking-wider truncate">

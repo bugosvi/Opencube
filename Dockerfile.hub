@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1.7
+
+# Stage 1: Build React + TypeScript Console UI
+FROM node:22-alpine AS ui-build
+WORKDIR /src/ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY ui/ ./
+RUN npm run typecheck && npm run build
+
+# Stage 2: Build static Go Hub & CLI binaries with embedded UI assets
+FROM golang:1.22-alpine AS go-build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . ./
+COPY --from=ui-build /src/ui/dist ./ui/dist
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/opencube-hub ./cmd/opencube-hub && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/opencube ./cmd/opencube
+
+# Stage 3: Minimal hardened non-root runtime image (65532:65532)
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates git tzdata && \
+    addgroup -g 65532 -S opencube && \
+    adduser -u 65532 -S -G opencube -h /data opencube && \
+    mkdir -p /data/repos /tmp && \
+    chown -R 65532:65532 /data
+
+COPY --from=go-build /out/opencube-hub /usr/local/bin/opencube-hub
+COPY --from=go-build /out/opencube /usr/local/bin/opencube
+
+WORKDIR /data
+USER 65532:65532
+EXPOSE 8080
+
+ENV OPENCUBE_LISTEN=":8080" \
+    OPENCUBE_DB="/data/opencube-hub.db" \
+    OPENCUBE_REPOS_DIR="/data/repos" \
+    HOME="/data"
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["wget", "-qO-", "http://127.0.0.1:8080/api/v1/health"]
+
+ENTRYPOINT ["/usr/local/bin/opencube-hub"]

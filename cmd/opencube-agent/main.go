@@ -27,6 +27,8 @@ func main() {
 	promURL := flag.String("prometheus-url", os.Getenv("OPENCUBE_PROMETHEUS_URL"), "Optional Prometheus server URL")
 	monURL := flag.String("monitoring-url", os.Getenv("OPENCUBE_MONITORING_URL"), "Optional Grafana/monitoring deep-link URL")
 	interval := flag.Duration("interval", 15*time.Second, "Observation & heartbeat poll interval")
+	enableTunnel := flag.Bool("enable-tunnel", envOr("OPENCUBE_ENABLE_TUNNEL", "true") == "true", "Enable outbound HTTP/SSE reverse control tunnel to Hub (default true when not --once)")
+	tunnelMaxBackoff := flag.Duration("tunnel-max-backoff", 30*time.Second, "Maximum reconnect backoff duration for outbound reverse control tunnel")
 	insecureSkipTLS := flag.Bool("insecure-skip-tls-verify", envOr("OPENCUBE_INSECURE_SKIP_TLS_VERIFY", "false") == "true", "Skip TLS certificate verification (unsafe; dev/testing only)")
 	once := flag.Bool("once", false, "Run one observation & heartbeat cycle and exit")
 	flag.Parse()
@@ -50,6 +52,8 @@ func main() {
 		PrometheusURL:         *promURL,
 		MonitoringURL:         *monURL,
 		PollInterval:          *interval,
+		DisableTunnel:         !*enableTunnel || *once,
+		TunnelMaxBackoff:      *tunnelMaxBackoff,
 		InsecureSkipTLSVerify: *insecureSkipTLS,
 	})
 

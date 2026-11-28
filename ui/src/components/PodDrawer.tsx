@@ -7,6 +7,8 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Pause,
+  Radio,
   RefreshCw,
   ScrollText,
   Search,
@@ -14,7 +16,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { ApiError, PodExecResponse, PodLogsResponse, apiFetch, downloadTextFile } from '../api';
+import { ApiError, PodExecResponse, PodLogLine, PodLogsResponse, apiFetch, downloadTextFile, streamSSE } from '../api';
 
 export interface PodDrawerTarget {
   clusterId: string;
@@ -78,6 +80,8 @@ export function PodDrawer({
   const [tail, setTail] = useState<number>(100);
   const [search, setSearch] = useState<string>('');
   const [timestamps, setTimestamps] = useState<boolean>(true);
+  const [followLogs, setFollowLogs] = useState<boolean>(false);
+  const [streamNotice, setStreamNotice] = useState<string>('');
   const [logsData, setLogsData] = useState<PodLogsResponse | null>(null);
   const [logsLoading, setLogsLoading] = useState<boolean>(false);
   const [logsError, setLogsError] = useState<string>('');
@@ -89,6 +93,7 @@ export function PodDrawer({
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const shellScrollRef = useRef<HTMLDivElement | null>(null);
+  const logsScrollRef = useRef<HTMLDivElement | null>(null);
   const logsCtrlRef = useRef<AbortController | null>(null);
   const execCtrlRef = useRef<AbortController | null>(null);
   const targetKey = `${target.clusterId}\0${target.namespace}\0${target.pod}`;
@@ -107,6 +112,8 @@ export function PodDrawer({
     const nextCtrs = latestContainersRef.current;
     setContainers(nextCtrs.length > 0 ? nextCtrs : ['app']);
     setSelectedContainer(nextCtrs[0] || '');
+    setFollowLogs(false);
+    setStreamNotice('');
     setLogsData(null);
     setLogsError('');
     setShellEntries([]);
@@ -141,6 +148,7 @@ export function PodDrawer({
 
     setLogsLoading(true);
     setLogsError('');
+    setStreamNotice('');
     try {
       const params = new URLSearchParams();
       if (selectedContainer) params.set('container', selectedContainer);
@@ -183,11 +191,106 @@ export function PodDrawer({
       logsCtrlRef.current?.abort();
       return;
     }
-    void fetchLogs();
+    if (!followLogs) {
+      void fetchLogs();
+      return () => {
+        logsCtrlRef.current?.abort();
+      };
+    }
+
+    // Live Follow Logs via Bearer-authenticated SSE stream (zero query-string tokens)
+    logsCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    logsCtrlRef.current = ctrl;
+    const reqKey = targetKey;
+    setLogsError('');
+    setStreamNotice('Connecting live log stream...');
+    setLogsLoading(true);
+    setLogsData((prev) => ({
+      cluster_id: target.clusterId,
+      namespace: target.namespace,
+      pod: target.pod,
+      container: selectedContainer || prev?.container || containers[0] || 'app',
+      containers: prev?.containers || containers,
+      has_sidecar: prev?.has_sidecar || false,
+      lines: [],
+    }));
+
+    const params = new URLSearchParams();
+    if (selectedContainer) params.set('container', selectedContainer);
+    params.set('tail', String(tail));
+    params.set('timestamps', timestamps ? 'true' : 'false');
+    if (search.trim()) params.set('search', search.trim());
+
+    const streamUrl = `/api/v1/clusters/${encodeURIComponent(target.clusterId)}/explorer/pods/${encodeURIComponent(
+      target.namespace
+    )}/${encodeURIComponent(target.pod)}/logs/stream?${params.toString()}`;
+
+    void streamSSE(
+      streamUrl,
+      token,
+      {
+        onOpen: (resp) => {
+          if (ctrl.signal.aborted || activeTargetKeyRef.current !== reqKey) return;
+          setLogsLoading(false);
+          const src = resp.headers.get('X-OpenCube-Data-Source') || 'gitops-projection';
+          setStreamNotice(
+            src === 'live-tunnel' ? 'Streaming live logs via outbound agent tunnel' : 'Streaming GitOps projection snapshot'
+          );
+        },
+        onEvent: (eventType, data) => {
+          if (ctrl.signal.aborted || activeTargetKeyRef.current !== reqKey) return;
+          if (eventType === 'log') {
+            try {
+              const parsed = JSON.parse(data) as PodLogLine;
+              setLogsData((prev) => {
+                const nextLines = [...(prev?.lines || []), parsed];
+                const capped = nextLines.length > 1000 ? nextLines.slice(nextLines.length - 1000) : nextLines;
+                return {
+                  cluster_id: target.clusterId,
+                  namespace: target.namespace,
+                  pod: target.pod,
+                  container: prev?.container || selectedContainer || 'app',
+                  containers: prev?.containers || containers,
+                  has_sidecar: prev?.has_sidecar || false,
+                  lines: capped,
+                };
+              });
+            } catch {
+              // ignore malformed line frame
+            }
+          } else if (eventType === 'notice') {
+            try {
+              const info = JSON.parse(data) as { message?: string };
+              if (info.message) setStreamNotice(info.message);
+            } catch {
+              setStreamNotice(data);
+            }
+          }
+        },
+      },
+      ctrl.signal
+    ).catch((err: unknown) => {
+      if (ctrl.signal.aborted || activeTargetKeyRef.current !== reqKey) return;
+      setLogsLoading(false);
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setLogsError(err instanceof Error ? err.message : 'Live log stream interrupted');
+      setFollowLogs(false);
+    });
+
     return () => {
-      logsCtrlRef.current?.abort();
+      ctrl.abort();
     };
-  }, [activeTab, minimized, fetchLogs]);
+  }, [activeTab, minimized, followLogs, fetchLogs, targetKey, target.clusterId, target.namespace, target.pod, selectedContainer, tail, timestamps, search, token, onUnauthorized, containers]);
+
+  useEffect(() => {
+    if (followLogs && logsScrollRef.current) {
+      logsScrollRef.current.scrollTop = logsScrollRef.current.scrollHeight;
+    }
+  }, [followLogs, logsData?.lines.length]);
 
   useEffect(() => {
     if (shellScrollRef.current) {
@@ -443,9 +546,38 @@ export function PodDrawer({
             </div>
 
             <div className="flex items-center gap-2">
+              {streamNotice && (
+                <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300">
+                  {streamNotice}
+                </span>
+              )}
               <button
                 type="button"
-                onClick={() => void fetchLogs()}
+                onClick={() => setFollowLogs((f) => !f)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-medium transition ${
+                  followLogs
+                    ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[#162032] hover:bg-[#1b273d] border-[#1f2d42] text-slate-200'
+                }`}
+              >
+                {followLogs ? (
+                  <>
+                    <Pause className="w-3.5 h-3.5 text-emerald-400" />
+                    Pause Follow
+                  </>
+                ) : (
+                  <>
+                    <Radio className="w-3.5 h-3.5 text-emerald-400" />
+                    Follow Logs
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFollowLogs(false);
+                  void fetchLogs();
+                }}
                 disabled={logsLoading}
                 className="inline-flex items-center gap-1 rounded-lg bg-[#162032] hover:bg-[#1b273d] border border-[#1f2d42] px-2.5 py-1 text-slate-200"
               >
@@ -464,7 +596,7 @@ export function PodDrawer({
           </div>
 
           {/* Monospace Log Stream */}
-          <div className="flex-1 overflow-auto bg-[#070b14] px-4 py-3 font-mono text-xs space-y-1">
+          <div ref={logsScrollRef} className="flex-1 overflow-auto bg-[#070b14] px-4 py-3 font-mono text-xs space-y-1">
             {logsError && <div className="text-rose-300">{logsError}</div>}
             {!logsError && logsData && logsData.lines.length === 0 && (
               <div className="text-slate-500 py-4">No log lines match the current filter criteria.</div>

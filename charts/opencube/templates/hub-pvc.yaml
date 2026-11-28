@@ -1,0 +1,18 @@
+{{- if and .Values.hub.persistence.enabled (eq (lower (default "sqlite" .Values.hub.db.driver)) "sqlite") }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "opencube.fullname" . }}-hub-data
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.hubSelectorLabels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- if .Values.hub.persistence.storageClassName }}
+  storageClassName: {{ .Values.hub.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.hub.persistence.size }}
+{{- end }}

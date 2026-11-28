@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Building2, Eye, Layers, Lock, RefreshCw, Shield, X } from 'lucide-react';
+import { AlertTriangle, BookOpen, Building2, Eye, Layers, Lock, RefreshCw, Shield, X } from 'lucide-react';
 import {
   ApiError,
   Cluster,
   CrossClusterProposalResponse,
   Proposal,
+  Runbook,
   SidecarBinding,
   Tenant,
   apiFetch,
@@ -1322,3 +1323,129 @@ export function CreateTenantModal({
     </div>
   );
 }
+
+const DEFAULT_RUNBOOK_YAML = `apiVersion: opencube.io/v1alpha1
+kind: Runbook
+metadata:
+  name: payments-oom-rightsize
+spec:
+  description: Rightsize memory (+50% up to 4Gi) on OOMKilled workloads in payments namespace
+  signal_types:
+    - OOMKilled
+  namespace_pattern: payments
+  action: rightsize-memory
+  patch_strategy: auto
+  patch_params:
+    memory_bump_percent: "50"
+    max_memory_mi: "4096"
+  confidence: 0.94
+  priority: 120
+  enabled: true
+`;
+
+export function ApplyRunbookModal({
+  token,
+  isAdmin,
+  onClose,
+  onUnauthorized,
+  onApplied,
+}: {
+  token: string;
+  isAdmin: boolean;
+  onClose: () => void;
+  onUnauthorized: () => void;
+  onApplied: (rb: Runbook) => void;
+}) {
+  useEscapeKey(onClose);
+  const [yamlText, setYamlText] = useState(DEFAULT_RUNBOOK_YAML);
+  const [signRunbook, setSignRunbook] = useState(isAdmin);
+  const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setErr('');
+    setSubmitting(true);
+    try {
+      const qs = isAdmin && signRunbook ? '?sign=true' : '';
+      const applied = await apiFetch<Runbook>(`/api/v1/runbooks${qs}`, token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/yaml' },
+        body: yamlText,
+      });
+      onApplied(applied);
+    } catch (ex: unknown) {
+      if (ex instanceof ApiError && ex.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setErr(ex instanceof Error ? ex.message : 'Failed to apply Runbook');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-6">
+      <form
+        onSubmit={submit}
+        className="bg-[#111927] border border-[#1f2d42] rounded-2xl max-w-2xl w-full p-6 space-y-4 text-xs shadow-2xl"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-white flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-sky-400" />
+            Apply Custom Runbook CRD (YAML)
+          </h3>
+          <button type="button" onClick={onClose} className="p-1 text-slate-400 hover:text-white">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        {err && <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 p-2.5 text-rose-300">{err}</div>}
+
+        <div>
+          <label className="block text-slate-300 mb-1.5">
+            Declarative <code className="text-sky-300">runbooks.opencube.io/v1alpha1</code> YAML
+          </label>
+          <textarea
+            value={yamlText}
+            onChange={(e) => setYamlText(e.target.value)}
+            rows={15}
+            required
+            spellCheck={false}
+            className="w-full rounded-xl bg-[#0b111e] border border-[#1f2d42] focus:border-sky-500 focus:outline-none p-3 font-mono text-xs text-slate-100 leading-relaxed"
+          />
+        </div>
+
+        {isAdmin && (
+          <label className="flex items-center gap-2 text-emerald-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={signRunbook}
+              onChange={(e) => setSignRunbook(e.target.checked)}
+              className="rounded border-slate-700"
+            />
+            <span>
+              Cryptographically sign with Hub HMAC-SHA256 (<code className="font-mono">?sign=true</code>) for{' '}
+              <code className="font-mono">require_signed_runbook</code> auto-git policies
+            </span>
+          </label>
+        )}
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-slate-300 hover:bg-[#162032]">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold px-4 py-2"
+          >
+            {submitting ? 'Applying...' : 'Apply Runbook'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+

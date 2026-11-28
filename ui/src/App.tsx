@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Boxes, ShieldCheck, X } from 'lucide-react';
+import { Boxes, KeyRound, ShieldCheck, X } from 'lucide-react';
 import {
   ApiError,
   AuditEvent,
@@ -8,12 +8,16 @@ import {
   HubOverview,
   Incident,
   NavSection,
+  OIDCAuthConfig,
   Principal,
   Proposal,
   ProviderCatalog,
+  Runbook,
   SidecarBinding,
   Tenant,
+  TunnelStatus,
   apiFetch,
+  streamSSE,
 } from './api';
 import { YamlModal } from './components/Badge';
 import { ClusterExplorerViews } from './components/ExplorerViews';
@@ -21,6 +25,7 @@ import { FleetViews } from './components/FleetViews';
 import { GitOpsViews } from './components/GitOpsViews';
 import { KubeconfigModal } from './components/KubeconfigModal';
 import {
+  ApplyRunbookModal,
   CreatePolicyModal,
   CreateTenantModal,
   CrossClusterCanaryModal,
@@ -48,6 +53,7 @@ const EXPLORER_SECTIONS: ReadonlySet<NavSection> = new Set<NavSection>([
 export default function App() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) || '');
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  const [oidcConfig, setOidcConfig] = useState<OIDCAuthConfig | null>(null);
   const [authError, setAuthError] = useState<string>('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginEmail, setLoginEmail] = useState('sre@opencube.io');
@@ -67,10 +73,12 @@ export default function App() {
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [policies, setPolicies] = useState<GuardrailPolicy[]>([]);
+  const [runbooks, setRunbooks] = useState<Runbook[]>([]);
   const [sidecars, setSidecars] = useState<SidecarBinding[]>([]);
   const [audits, setAudits] = useState<AuditEvent[]>([]);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalog | null>(null);
+  const [activeTunnelStatus, setActiveTunnelStatus] = useState<TunnelStatus | null>(null);
 
   const [activeProposalId, setActiveProposalId] = useState<string>('');
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -79,6 +87,7 @@ export default function App() {
   const [busyProposalId, setBusyProposalId] = useState<string>('');
   const [busyIncidentId, setBusyIncidentId] = useState<string>('');
   const [busyPolicyId, setBusyPolicyId] = useState<string>('');
+  const [busyRunbookId, setBusyRunbookId] = useState<string>('');
   const [busySidecarId, setBusySidecarId] = useState<string>('');
   const [busyClusterId, setBusyClusterId] = useState<string>('');
   const [busyTenantId, setBusyTenantId] = useState<string>('');
@@ -93,6 +102,7 @@ export default function App() {
   const [showSyncRancher, setShowSyncRancher] = useState(false);
   const [showSignalModal, setShowSignalModal] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [showRunbookModal, setShowRunbookModal] = useState(false);
   const [showCrossClusterModal, setShowCrossClusterModal] = useState(false);
   const [showCreateTenantModal, setShowCreateTenantModal] = useState(false);
   const [sidecarModalPreset, setSidecarModalPreset] = useState<{
@@ -111,6 +121,50 @@ export default function App() {
   const isAdmin = principal?.role === 'admin';
   const canMutate = principal?.role === 'admin' || principal?.role === 'operator';
 
+  // Fetch OIDC PKCE provider discovery & process one-time #oidc_handoff fragment on unauthenticated load
+  useEffect(() => {
+    if (token) return;
+    let cancelled = false;
+    void apiFetch<OIDCAuthConfig>('/api/v1/auth/oidc/config', '')
+      .then((cfg) => {
+        if (!cancelled) setOidcConfig(cfg);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+
+    if (typeof window !== 'undefined' && window.location.hash.includes('oidc_handoff=')) {
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const code = hashParams.get('oidc_handoff');
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      if (code) {
+        setLoginBusy(true);
+        setAuthError('');
+        void apiFetch<{ token: string; principal?: Principal }>('/api/v1/auth/oidc/exchange', '', {
+          method: 'POST',
+          body: JSON.stringify({ handoff_code: code }),
+        })
+          .then((res) => {
+            if (cancelled) return;
+            localStorage.setItem(TOKEN_KEY, res.token);
+            setToken(res.token);
+            if (res.principal) setPrincipal(res.principal);
+          })
+          .catch((err: unknown) => {
+            if (!cancelled) {
+              setAuthError(err instanceof Error ? err.message : 'OIDC SSO handoff exchange failed');
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setLoginBusy(false);
+          });
+      }
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 767px)');
@@ -127,6 +181,7 @@ export default function App() {
     localStorage.removeItem(TOKEN_KEY);
     setToken('');
     setPrincipal(null);
+    setActiveTunnelStatus(null);
     setPodDrawerTarget(null);
     setKubeconfigClusterId('');
     setYamlModal(null);
@@ -142,13 +197,14 @@ export default function App() {
     try {
       const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
       const init = { signal: ctrl.signal };
-      const [me, ov, cls, incs, props, pols, scs, auds, tens, provs] = await Promise.all([
+      const [me, ov, cls, incs, props, pols, rbs, scs, auds, tens, provs] = await Promise.all([
         apiFetch<Principal>('/api/v1/auth/me', token, init),
         apiFetch<HubOverview>('/api/v1/overview', token, init),
         apiFetch<Cluster[]>('/api/v1/clusters', token, init),
         apiFetch<Incident[]>(`/api/v1/incidents${qs}`, token, init),
         apiFetch<Proposal[]>(`/api/v1/proposals${qs}`, token, init),
         apiFetch<GuardrailPolicy[]>(`/api/v1/policies${qs}`, token, init),
+        apiFetch<Runbook[]>(`/api/v1/runbooks${qs}`, token, init).catch(() => [] as Runbook[]),
         apiFetch<SidecarBinding[]>(`/api/v1/sidecars${qs}`, token, init),
         apiFetch<AuditEvent[]>(`/api/v1/audit-events${qs}`, token, init),
         apiFetch<Tenant[]>('/api/v1/tenants', token, init),
@@ -161,6 +217,7 @@ export default function App() {
       setIncidents(incs);
       setProposals(props);
       setPolicies(pols);
+      setRunbooks(rbs);
       setSidecars(scs);
       setAudits(auds);
       setTenants(tens);
@@ -191,6 +248,65 @@ export default function App() {
       loadCtrlRef.current?.abort();
     };
   }, [loadAll]);
+
+  // Fetch active cluster live tunnel status for TopBar indicator
+  useEffect(() => {
+    if (!token || !selectedClusterId) {
+      setActiveTunnelStatus(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    void apiFetch<TunnelStatus>(
+      `/api/v1/clusters/${encodeURIComponent(selectedClusterId)}/tunnel/status`,
+      token,
+      { signal: ctrl.signal }
+    )
+      .then((st) => {
+        if (!ctrl.signal.aborted) setActiveTunnelStatus(st);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setActiveTunnelStatus(null);
+      });
+    return () => ctrl.abort();
+  }, [token, selectedClusterId, refreshTick]);
+
+  // Subscribe to tenant-scoped control-plane SSE events (Bearer header only) for live UI updates
+  useEffect(() => {
+    if (!token) return;
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void loadAll();
+      }, 600);
+    };
+    const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
+    void streamSSE(
+      `/api/v1/stream/events${qs}`,
+      token,
+      {
+        onEvent: (eventType) => {
+          if (
+            eventType === 'proposal.updated' ||
+            eventType === 'incident.updated' ||
+            eventType === 'tunnel.connected' ||
+            eventType === 'tunnel.disconnected'
+          ) {
+            scheduleRefresh();
+          }
+        },
+      },
+      ctrl.signal
+    ).catch(() => {
+      // ignore transient disconnects; manual refresh remains available
+    });
+    return () => {
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [token, selectedClusterId, loadAll]);
 
   const handleSelectNav = (next: NavSection) => {
     if (EXPLORER_SECTIONS.has(next) && !selectedClusterId && clusters.length > 0) {
@@ -440,6 +556,71 @@ export default function App() {
     }
   };
 
+  const handleVerifyProposal = async (proposalId: string) => {
+    if (busyProposalId) return;
+    setBusyProposalId(proposalId);
+    try {
+      const updated = await apiFetch<Proposal>(`/api/v1/proposals/${encodeURIComponent(proposalId)}/verify`, token, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setBanner({ kind: 'ok', text: `Verified soak health for proposal ${updated.id}` });
+      await loadAll();
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to verify proposal soak' });
+    } finally {
+      setBusyProposalId('');
+    }
+  };
+
+  const handleRollbackProposal = async (proposalId: string) => {
+    if (busyProposalId) return;
+    if (!window.confirm(`Execute Git revert rollback for merged proposal ${proposalId}?`)) return;
+    setBusyProposalId(proposalId);
+    try {
+      const updated = await apiFetch<Proposal>(`/api/v1/proposals/${encodeURIComponent(proposalId)}/rollback`, token, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Operator-initiated Git revert rollback from Console' }),
+      });
+      setBanner({
+        kind: 'ok',
+        text: `Rolled back proposal ${updated.id} via revert commit ${(updated.rollback_commit_sha || '').slice(0, 10) || 'pending'}`,
+      });
+      await loadAll();
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to roll back proposal' });
+    } finally {
+      setBusyProposalId('');
+    }
+  };
+
+  const handleDeleteRunbook = async (runbookId: string) => {
+    if (busyRunbookId) return;
+    if (!window.confirm(`Delete custom Runbook "${runbookId}"?`)) return;
+    setBusyRunbookId(runbookId);
+    try {
+      await apiFetch(`/api/v1/runbooks/${encodeURIComponent(runbookId)}`, token, { method: 'DELETE' });
+      setBanner({ kind: 'ok', text: `Deleted custom Runbook "${runbookId}"` });
+      await loadAll();
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to delete Runbook' });
+    } finally {
+      setBusyRunbookId('');
+    }
+  };
+
   const handleOpenPodDrawer = useCallback((target: PodDrawerTarget) => {
     podDrawerNonceRef.current += 1;
     setPodDrawerTarget({ ...target, openNonce: podDrawerNonceRef.current });
@@ -469,6 +650,24 @@ export default function App() {
           {authError && (
             <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-300">
               {authError}
+            </div>
+          )}
+
+          {oidcConfig?.enabled && oidcConfig.providers.length > 0 && (
+            <div className="space-y-2 pb-4 border-b border-[#1f2d42]">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Enterprise SSO (OIDC Authorization Code + PKCE)
+              </div>
+              {oidcConfig.providers.map((prov) => (
+                <a
+                  key={prov.name}
+                  href={prov.login_path}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 font-semibold py-2.5 px-4 text-xs transition"
+                >
+                  <KeyRound className="w-4 h-4 text-emerald-400" />
+                  Sign in with SSO ({prov.name})
+                </a>
+              ))}
             </div>
           )}
 
@@ -539,7 +738,7 @@ export default function App() {
 
           <div className="flex items-center justify-center gap-2 text-[11px] text-slate-500">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>OIDC + SPIFFE workload identity · Immutable SQLite audit chain</span>
+            <span>OIDC PKCE + SPIFFE workload identity · Immutable SQLite/Postgres audit chain</span>
           </div>
         </div>
       </div>
@@ -562,6 +761,7 @@ export default function App() {
           proposals: proposals.length,
           incidents: incidents.length,
           policies: policies.length,
+          runbooks: runbooks.length,
           sidecars: sidecars.length,
           audits: audits.length,
           clusters: clusters.length,
@@ -573,6 +773,7 @@ export default function App() {
         <TopBar
           nav={nav}
           activeCluster={activeCluster}
+          tunnelStatus={activeTunnelStatus}
           principal={principal}
           canMutate={canMutate}
           hasClusters={clusters.length > 0}
@@ -642,11 +843,13 @@ export default function App() {
           {(nav === 'proposals' ||
             nav === 'incidents' ||
             nav === 'policies' ||
+            nav === 'runbooks' ||
             nav === 'sidecars' ||
             nav === 'audit') && (
             <GitOpsViews
               nav={nav}
               principal={principal}
+              isAdmin={isAdmin}
               canMutate={canMutate}
               hasClusters={clusters.length > 0}
               clusterNameMap={clusterNameMap}
@@ -655,6 +858,8 @@ export default function App() {
               onSelectProposalId={setActiveProposalId}
               busyProposalId={busyProposalId}
               onProposalDecision={(id, act) => void handleProposalDecision(id, act)}
+              onVerifyProposal={(id) => void handleVerifyProposal(id)}
+              onRollbackProposal={(id) => void handleRollbackProposal(id)}
               onOpenCrossClusterModal={() => setShowCrossClusterModal(true)}
               incidents={incidents}
               busyIncidentId={busyIncidentId}
@@ -663,6 +868,10 @@ export default function App() {
               busyPolicyId={busyPolicyId}
               onOpenPolicyModal={() => setShowPolicyModal(true)}
               onDeletePolicy={(polId) => void handleDeletePolicy(polId)}
+              runbooks={runbooks}
+              busyRunbookId={busyRunbookId}
+              onOpenRunbookModal={() => setShowRunbookModal(true)}
+              onDeleteRunbook={(rbId) => void handleDeleteRunbook(rbId)}
               sidecars={sidecars}
               busySidecarId={busySidecarId}
               onOpenSidecarModal={() =>
@@ -890,6 +1099,24 @@ export default function App() {
           onCreated={async (ten) => {
             setShowCreateTenantModal(false);
             setBanner({ kind: 'ok', text: `Created tenant "${ten.name}" (${ten.slug})` });
+            await loadAll();
+          }}
+        />
+      )}
+
+      {showRunbookModal && canMutate && (
+        <ApplyRunbookModal
+          token={token}
+          isAdmin={isAdmin}
+          onClose={() => setShowRunbookModal(false)}
+          onUnauthorized={handleLogout}
+          onApplied={async (rb) => {
+            setShowRunbookModal(false);
+            setNav('runbooks');
+            setBanner({
+              kind: 'ok',
+              text: `Applied Runbook "${rb.name}" (${rb.signature_verified ? 'HMAC Signed' : 'Unsigned'})`,
+            });
             await loadAll();
           }}
         />

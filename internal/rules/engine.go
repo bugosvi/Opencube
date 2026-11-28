@@ -5,10 +5,12 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/bugosvi/Opencube/internal/domain"
+	"github.com/bugosvi/Opencube/internal/gitbridge"
 	"gopkg.in/yaml.v3"
 )
 
@@ -22,9 +24,13 @@ type RemediationPlan struct {
 	Rationale        string
 	ReplicaDelta     int
 	FilePath         string
+	LayoutType       gitbridge.WorkloadLayoutType
 	OriginalManifest string
 	ProposedManifest string
 	UnifiedDiff      string
+	SignedRunbook    bool
+	Confidence       float64
+	CustomRunbookID  string
 }
 
 type Engine struct{}
@@ -33,8 +39,16 @@ func NewEngine() *Engine {
 	return &Engine{}
 }
 
-// Evaluate matches a normalized Signal against deterministic V1 remediation rules and builds a Git manifest proposal.
+// Evaluate matches a normalized Signal against built-in deterministic remediation rules
+// across plain K8s YAML, Helm values.yaml, and Kustomize overlays.
 func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest ManifestReader) (*RemediationPlan, bool) {
+	return e.EvaluateWithRunbooks(sig, manifestRoot, readManifest, nil, nil)
+}
+
+// EvaluateWithRunbooks evaluates tenant-scoped enabled custom Runbooks first (sorted by Priority DESC, CreatedAt ASC),
+// then falls back to built-in deterministic remediation rules. Custom runbooks carry SignedRunbook=true ONLY
+// when their HMAC-SHA256 signature verifies against signingKey.
+func (e *Engine) EvaluateWithRunbooks(sig domain.Signal, manifestRoot string, readManifest ManifestReader, runbooks []domain.Runbook, signingKey []byte) (*RemediationPlan, bool) {
 	if strings.TrimSpace(manifestRoot) == "" {
 		manifestRoot = "workloads"
 	}
@@ -61,16 +75,41 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 		container = name
 	}
 
-	targetPath := path.Join(manifestRoot, ns, fmt.Sprintf("%s.yaml", strings.ToLower(name)))
-	if err := domain.ValidateRelativePath(targetPath); err != nil {
+	// 1. Evaluate enabled custom Runbooks ordered by Priority DESC, CreatedAt ASC.
+	if len(runbooks) > 0 {
+		var matched []domain.Runbook
+		for _, rb := range runbooks {
+			if matchesCustomRunbook(rb, sig, ns) {
+				matched = append(matched, rb)
+			}
+		}
+		sort.SliceStable(matched, func(i, j int) bool {
+			if matched[i].Priority != matched[j].Priority {
+				return matched[i].Priority > matched[j].Priority
+			}
+			return matched[i].CreatedAt.Before(matched[j].CreatedAt)
+		})
+		for _, rb := range matched {
+			plan, ok := e.applyCustomRunbook(rb, sig, manifestRoot, ns, kind, name, container, readManifest, signingKey)
+			if ok {
+				return plan, true
+			}
+		}
+	}
+
+	// 2. Built-in deterministic remediation rules with Helm/Kustomize/Plain auto-detection.
+	layout := gitbridge.DetectWorkloadLayoutWithReader(manifestRoot, ns, name, "auto", readManifest)
+	if err := domain.ValidateRelativePath(layout.RelativePath); err != nil {
 		return nil, false
 	}
-	var existing string
-	var exists bool
-	if readManifest != nil {
-		existing, exists = readManifest(targetPath)
+
+	if layout.Type == gitbridge.LayoutHelmValues || layout.Type == gitbridge.LayoutKustomize {
+		return e.evaluateBuiltinNonPlain(sig, layout, ns, kind, name, container)
 	}
-	if !exists || strings.TrimSpace(existing) == "" {
+
+	targetPath := layout.RelativePath
+	existing := layout.ExistingYAML
+	if strings.TrimSpace(existing) == "" {
 		var err error
 		existing, err = baselineDeploymentYAML(ns, name, container)
 		if err != nil {
@@ -80,8 +119,11 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 
 	switch sig.Type {
 	case "OOMKilled", "HighMemorySaturation":
-		proposed, oldMem, newMem, err := bumpContainerMemory(existing, container)
+		proposed, oldMem, newMem, err := bumpContainerMemoryWithOpts(existing, container, 100, maxMemoryBumpMi)
 		if err != nil {
+			return nil, false
+		}
+		if err := gitbridge.ValidateManifestDryRunForLayout(gitbridge.LayoutPlainManifest, targetPath, proposed); err != nil {
 			return nil, false
 		}
 		diff := buildUnifiedDiff(targetPath, existing, proposed)
@@ -92,14 +134,20 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 			Rationale:        fmt.Sprintf("Deterministic rule matched %s on %s/%s (%s). Proposing declarative memory bump from %s to %s via GitOps PR instead of live cluster mutation.", sig.Type, kind, name, sig.Message, oldMem, newMem),
 			ReplicaDelta:     0,
 			FilePath:         targetPath,
+			LayoutType:       gitbridge.LayoutPlainManifest,
 			OriginalManifest: existing,
 			ProposedManifest: proposed,
 			UnifiedDiff:      diff,
+			SignedRunbook:    true,
+			Confidence:       0.92,
 		}, true
 
 	case "CrashLoopBackOff", "ImagePullBackOff":
-		proposed, oldImg, newImg, err := rollbackContainerImage(existing, container)
+		proposed, oldImg, newImg, err := rollbackContainerImageWithTag(existing, container, "")
 		if err != nil {
+			return nil, false
+		}
+		if err := gitbridge.ValidateManifestDryRunForLayout(gitbridge.LayoutPlainManifest, targetPath, proposed); err != nil {
 			return nil, false
 		}
 		diff := buildUnifiedDiff(targetPath, existing, proposed)
@@ -110,15 +158,21 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 			Rationale:        fmt.Sprintf("Deterministic rule matched %s on %s/%s (%s). Proposing declarative image pin rollback to last stable tag (%s) in Git.", sig.Type, kind, name, sig.Message, newImg),
 			ReplicaDelta:     0,
 			FilePath:         targetPath,
+			LayoutType:       gitbridge.LayoutPlainManifest,
 			OriginalManifest: existing,
 			ProposedManifest: proposed,
 			UnifiedDiff:      diff,
+			SignedRunbook:    true,
+			Confidence:       0.92,
 		}, true
 
 	case "HighSaturation":
 		delta := 2
 		proposed, oldRep, newRep, err := scaleReplicas(existing, delta)
 		if err != nil {
+			return nil, false
+		}
+		if err := gitbridge.ValidateManifestDryRunForLayout(gitbridge.LayoutPlainManifest, targetPath, proposed); err != nil {
 			return nil, false
 		}
 		diff := buildUnifiedDiff(targetPath, existing, proposed)
@@ -129,14 +183,20 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 			Rationale:        fmt.Sprintf("Deterministic rule matched %s on %s/%s (%s). Proposing horizontal replica increase (+%d) in Git manifest.", sig.Type, kind, name, sig.Message, delta),
 			ReplicaDelta:     delta,
 			FilePath:         targetPath,
+			LayoutType:       gitbridge.LayoutPlainManifest,
 			OriginalManifest: existing,
 			ProposedManifest: proposed,
 			UnifiedDiff:      diff,
+			SignedRunbook:    true,
+			Confidence:       0.92,
 		}, true
 
 	case "ProbeUnhealthy":
-		proposed, oldDelay, newDelay, err := tuneProbeInitialDelay(existing, container)
+		proposed, oldDelay, newDelay, err := tuneProbeInitialDelayWithBump(existing, container, 20)
 		if err != nil {
+			return nil, false
+		}
+		if err := gitbridge.ValidateManifestDryRunForLayout(gitbridge.LayoutPlainManifest, targetPath, proposed); err != nil {
 			return nil, false
 		}
 		diff := buildUnifiedDiff(targetPath, existing, proposed)
@@ -147,12 +207,237 @@ func (e *Engine) Evaluate(sig domain.Signal, manifestRoot string, readManifest M
 			Rationale:        fmt.Sprintf("Deterministic rule matched %s on %s/%s (%s). Proposing declarative probe delay adjustment in Git.", sig.Type, kind, name, sig.Message),
 			ReplicaDelta:     0,
 			FilePath:         targetPath,
+			LayoutType:       gitbridge.LayoutPlainManifest,
 			OriginalManifest: existing,
 			ProposedManifest: proposed,
 			UnifiedDiff:      diff,
+			SignedRunbook:    true,
+			Confidence:       0.92,
 		}, true
 	default:
 		return nil, false
+	}
+}
+
+func (e *Engine) evaluateBuiltinNonPlain(sig domain.Signal, layout gitbridge.WorkloadLayout, ns, kind, name, container string) (*RemediationPlan, bool) {
+	var ruleID, action string
+	mut := gitbridge.PatchMutation{
+		ResourceKind:  kind,
+		ResourceName:  name,
+		Namespace:     ns,
+		ContainerName: container,
+	}
+	switch sig.Type {
+	case "OOMKilled", "HighMemorySaturation":
+		ruleID = "rule-oom-memory-rightsize"
+		action = "rightsize-memory"
+		mut.Action = action
+	case "CrashLoopBackOff", "ImagePullBackOff":
+		ruleID = "rule-crashloop-image-rollback"
+		action = "rollback-image"
+		mut.Action = action
+	case "HighSaturation":
+		ruleID = "rule-saturation-scale-out"
+		action = "scale-replicas"
+		mut.Action = action
+		mut.ReplicaDelta = 2
+	case "ProbeUnhealthy":
+		ruleID = "rule-probe-initial-delay-tune"
+		action = "tune-probe"
+		mut.Action = action
+		mut.ProbeDelaySeconds = 20
+	default:
+		return nil, false
+	}
+
+	var proposed, summary string
+	var repDelta int
+	var err error
+	if layout.Type == gitbridge.LayoutHelmValues {
+		proposed, summary, repDelta, err = gitbridge.PatchHelmValues(layout.ExistingYAML, mut)
+	} else {
+		proposed, summary, repDelta, err = gitbridge.PatchKustomizeOverlay(layout.ExistingYAML, mut)
+	}
+	if err != nil {
+		return nil, false
+	}
+	if err := gitbridge.ValidateManifestDryRunForLayout(layout.Type, layout.RelativePath, proposed); err != nil {
+		return nil, false
+	}
+	diff := buildUnifiedDiff(layout.RelativePath, layout.ExistingYAML, proposed)
+	return &RemediationPlan{
+		RuleID:           ruleID,
+		Action:           action,
+		Title:            fmt.Sprintf("%s for %s/%s", summary, ns, name),
+		Rationale:        fmt.Sprintf("Deterministic rule matched %s on %s/%s (%s) using %s layout. %s via GitOps PR.", sig.Type, kind, name, sig.Message, layout.Type, summary),
+		ReplicaDelta:     repDelta,
+		FilePath:         layout.RelativePath,
+		LayoutType:       layout.Type,
+		OriginalManifest: layout.ExistingYAML,
+		ProposedManifest: proposed,
+		UnifiedDiff:      diff,
+		SignedRunbook:    true,
+		Confidence:       0.92,
+	}, true
+}
+
+func matchesCustomRunbook(rb domain.Runbook, sig domain.Signal, ns string) bool {
+	if !rb.Enabled {
+		return false
+	}
+	if strings.TrimSpace(rb.ClusterID) != "" && rb.ClusterID != sig.ClusterID {
+		return false
+	}
+	sigMatched := false
+	for _, st := range rb.SignalTypes {
+		if strings.EqualFold(strings.TrimSpace(st), strings.TrimSpace(sig.Type)) {
+			sigMatched = true
+			break
+		}
+	}
+	if !sigMatched {
+		return false
+	}
+	pat := strings.TrimSpace(rb.NamespacePattern)
+	if pat != "" && pat != "*" {
+		ok, err := path.Match(pat, ns)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) applyCustomRunbook(rb domain.Runbook, sig domain.Signal, manifestRoot, ns, kind, name, container string, readManifest ManifestReader, signingKey []byte) (*RemediationPlan, bool) {
+	layout := gitbridge.DetectWorkloadLayoutWithReader(manifestRoot, ns, name, rb.PatchStrategy, readManifest)
+	if err := domain.ValidateRelativePath(layout.RelativePath); err != nil {
+		return nil, false
+	}
+
+	mut := gitbridge.PatchMutation{
+		Action:          rb.Action,
+		ResourceKind:    kind,
+		ResourceName:    name,
+		Namespace:       ns,
+		ContainerName:   container,
+		TargetImageTag:  strings.TrimSpace(rb.PatchParams["target_image_tag"]),
+		EnvKey:          strings.TrimSpace(rb.PatchParams["env_key"]),
+		EnvValue:        rb.PatchParams["env_value"],
+		AnnotationKey:   strings.TrimSpace(rb.PatchParams["annotation_key"]),
+		AnnotationValue: rb.PatchParams["annotation_value"],
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(rb.PatchParams["memory_bump_percent"])); err == nil && v > 0 {
+		mut.MemoryBumpPercent = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(rb.PatchParams["max_memory_mi"])); err == nil && v > 0 {
+		mut.MaxMemoryMi = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(rb.PatchParams["replica_delta"])); err == nil && v != 0 {
+		mut.ReplicaDelta = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(rb.PatchParams["probe_delay_seconds"])); err == nil && v > 0 {
+		mut.ProbeDelaySeconds = v
+	}
+
+	var original, proposed, summary string
+	var repDelta int
+	var err error
+
+	switch layout.Type {
+	case gitbridge.LayoutHelmValues:
+		original = layout.ExistingYAML
+		proposed, summary, repDelta, err = gitbridge.PatchHelmValues(original, mut)
+	case gitbridge.LayoutKustomize:
+		original = layout.ExistingYAML
+		proposed, summary, repDelta, err = gitbridge.PatchKustomizeOverlay(original, mut)
+	default:
+		original = layout.ExistingYAML
+		if strings.TrimSpace(original) == "" {
+			original, err = baselineDeploymentYAML(ns, name, container)
+			if err != nil {
+				return nil, false
+			}
+		}
+		proposed, summary, repDelta, err = applyPlainManifestMutation(original, container, mut)
+	}
+	if err != nil {
+		return nil, false
+	}
+	if err := gitbridge.ValidateManifestDryRunForLayout(layout.Type, layout.RelativePath, proposed); err != nil {
+		return nil, false
+	}
+
+	conf := rb.Confidence
+	if conf <= 0 {
+		conf = 0.90
+	}
+	signed := domain.VerifyRunbookSignature(&rb, signingKey)
+	diff := buildUnifiedDiff(layout.RelativePath, original, proposed)
+	return &RemediationPlan{
+		RuleID:           "runbook:" + rb.Name,
+		Action:           rb.Action,
+		Title:            fmt.Sprintf("[Runbook %s] %s for %s/%s", rb.Name, summary, ns, name),
+		Rationale:        fmt.Sprintf("Custom Runbook %q matched %s on %s/%s (%s) [layout=%s, signed=%v]. %s via GitOps PR.", rb.Name, sig.Type, kind, name, sig.Message, layout.Type, signed, summary),
+		ReplicaDelta:     repDelta,
+		FilePath:         layout.RelativePath,
+		LayoutType:       layout.Type,
+		OriginalManifest: original,
+		ProposedManifest: proposed,
+		UnifiedDiff:      diff,
+		SignedRunbook:    signed,
+		Confidence:       conf,
+		CustomRunbookID:  rb.ID,
+	}, true
+}
+
+func applyPlainManifestMutation(existing, container string, mut gitbridge.PatchMutation) (string, string, int, error) {
+	switch mut.Action {
+	case "rightsize-memory":
+		proposed, oldMem, newMem, err := bumpContainerMemoryWithOpts(existing, container, mut.MemoryBumpPercent, mut.MaxMemoryMi)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Rightsize memory (%s → %s)", oldMem, newMem), 0, nil
+	case "scale-replicas":
+		delta := mut.ReplicaDelta
+		if delta == 0 {
+			delta = 2
+		}
+		proposed, oldRep, newRep, err := scaleReplicas(existing, delta)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Scale replicas (%d → %d)", oldRep, newRep), delta, nil
+	case "rollback-image":
+		proposed, oldImg, newImg, err := rollbackContainerImageWithTag(existing, container, mut.TargetImageTag)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Rollback image (%s → %s)", oldImg, newImg), 0, nil
+	case "tune-probe":
+		bump := mut.ProbeDelaySeconds
+		if bump <= 0 {
+			bump = 20
+		}
+		proposed, oldDelay, newDelay, err := tuneProbeInitialDelayWithBump(existing, container, bump)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Tune probe delay (%ds → %ds)", oldDelay, newDelay), 0, nil
+	case "set-env":
+		proposed, err := setContainerEnv(existing, container, mut.EnvKey, mut.EnvValue)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Set container env %s", mut.EnvKey), 0, nil
+	case "annotate-pod-template":
+		proposed, err := setPodTemplateAnnotation(existing, mut.AnnotationKey, mut.AnnotationValue)
+		if err != nil {
+			return "", "", 0, err
+		}
+		return proposed, fmt.Sprintf("Annotate pod template %s", mut.AnnotationKey), 0, nil
+	default:
+		return "", "", 0, fmt.Errorf("unsupported action %q", mut.Action)
 	}
 }
 
@@ -217,7 +502,7 @@ func baselineDeploymentYAML(ns, name, container string) (string, error) {
 
 const maxMemoryBumpMi = 4096
 
-func bumpContainerMemory(rawYAML, containerName string) (string, string, string, error) {
+func bumpContainerMemoryWithOpts(rawYAML, containerName string, bumpPct, capMi int) (string, string, string, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(rawYAML), &doc); err != nil {
 		return "", "", "", err
@@ -256,16 +541,27 @@ func bumpContainerMemory(rawYAML, containerName string) (string, string, string,
 		}
 	}
 
-	// Never downgrade or emit a no-op commit when already at or above the cap.
-	if curMi >= maxMemoryBumpMi {
-		return "", "", "", fmt.Errorf("memory limit %s (%dMi) is already at or above cap (%dMi)", oldLim, curMi, maxMemoryBumpMi)
+	if capMi <= 0 {
+		capMi = maxMemoryBumpMi
 	}
-	newLimMi := minInt(curMi*2, maxMemoryBumpMi)
+	if bumpPct <= 0 {
+		bumpPct = 100
+	}
+
+	// Never downgrade or emit a no-op commit when already at or above the cap.
+	if curMi >= capMi {
+		return "", "", "", fmt.Errorf("memory limit %s (%dMi) is already at or above cap (%dMi)", oldLim, curMi, capMi)
+	}
+	bumped := int(math.Ceil(float64(curMi) * (1.0 + float64(bumpPct)/100.0)))
+	newLimMi := minInt(bumped, capMi)
 	if newLimMi <= curMi {
 		return "", "", "", fmt.Errorf("cannot bump memory limit from %dMi", curMi)
 	}
 
 	newReqMi := maxInt(newLimMi/2, 256)
+	if newReqMi > newLimMi {
+		newReqMi = newLimMi
+	}
 	if oldReq := quantityString(requests["memory"]); oldReq != "" {
 		if existingReqMi, err := parseMemoryMi(oldReq); err == nil && existingReqMi > newReqMi {
 			newReqMi = minInt(existingReqMi, newLimMi)
@@ -321,7 +617,7 @@ func extractPodTemplateAnnotations(doc map[string]any) map[string]any {
 	return ann
 }
 
-func rollbackContainerImage(rawYAML, containerName string) (string, string, string, error) {
+func rollbackContainerImageWithTag(rawYAML, containerName, targetTag string) (string, string, string, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(rawYAML), &doc); err != nil {
 		return "", "", "", err
@@ -337,9 +633,17 @@ func rollbackContainerImage(rawYAML, containerName string) (string, string, stri
 	}
 
 	newImg := ""
-	if ann := extractPodTemplateAnnotations(doc); ann != nil {
-		if prev, ok := ann["opencube.io/previous-stable-image"].(string); ok && strings.TrimSpace(prev) != "" && prev != oldImg {
-			newImg = strings.TrimSpace(prev)
+	if strings.TrimSpace(targetTag) != "" {
+		repo, _, _ := splitImageRef(oldImg)
+		if repo != "" {
+			newImg = repo + ":" + strings.TrimSpace(targetTag)
+		}
+	}
+	if newImg == "" {
+		if ann := extractPodTemplateAnnotations(doc); ann != nil {
+			if prev, ok := ann["opencube.io/previous-stable-image"].(string); ok && strings.TrimSpace(prev) != "" && prev != oldImg {
+				newImg = strings.TrimSpace(prev)
+			}
 		}
 	}
 	if newImg == "" {
@@ -399,7 +703,7 @@ func scaleReplicas(rawYAML string, delta int) (string, int, int, error) {
 	return out, oldRep, newRep, err
 }
 
-func tuneProbeInitialDelay(rawYAML, containerName string) (string, int, int, error) {
+func tuneProbeInitialDelayWithBump(rawYAML, containerName string, bumpSeconds int) (string, int, int, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(rawYAML), &doc); err != nil {
 		return "", 0, 0, err
@@ -432,10 +736,74 @@ func tuneProbeInitialDelay(rawYAML, containerName string) (string, int, int, err
 	case float64:
 		oldDelay = int(v)
 	}
-	newDelay := oldDelay + 20
+	if bumpSeconds <= 0 {
+		bumpSeconds = 20
+	}
+	newDelay := oldDelay + bumpSeconds
 	lp["initialDelaySeconds"] = newDelay
 	out, err := marshalYAML(doc)
 	return out, oldDelay, newDelay, err
+}
+
+func setContainerEnv(rawYAML, containerName, envKey, envVal string) (string, error) {
+	if strings.TrimSpace(envKey) == "" {
+		return "", fmt.Errorf("env_key is required")
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(rawYAML), &doc); err != nil {
+		return "", err
+	}
+	containers := extractContainers(doc)
+	if len(containers) == 0 {
+		return "", fmt.Errorf("no containers in manifest")
+	}
+	target := selectContainer(containers, containerName)
+	rawEnv, _ := target["env"].([]any)
+	updated := false
+	for _, item := range rawEnv {
+		if m, ok := item.(map[string]any); ok {
+			if n, _ := m["name"].(string); n == envKey {
+				m["value"] = envVal
+				updated = true
+				break
+			}
+		}
+	}
+	if !updated {
+		rawEnv = append(rawEnv, map[string]any{"name": envKey, "value": envVal})
+		target["env"] = rawEnv
+	}
+	return marshalYAML(doc)
+}
+
+func setPodTemplateAnnotation(rawYAML, annKey, annVal string) (string, error) {
+	if strings.TrimSpace(annKey) == "" {
+		return "", fmt.Errorf("annotation_key is required")
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(rawYAML), &doc); err != nil {
+		return "", err
+	}
+	spec, _ := doc["spec"].(map[string]any)
+	if spec == nil {
+		return "", fmt.Errorf("manifest missing spec")
+	}
+	tmpl, _ := spec["template"].(map[string]any)
+	if tmpl == nil {
+		return "", fmt.Errorf("manifest missing spec.template")
+	}
+	meta, _ := tmpl["metadata"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+		tmpl["metadata"] = meta
+	}
+	anns, _ := meta["annotations"].(map[string]any)
+	if anns == nil {
+		anns = map[string]any{}
+		meta["annotations"] = anns
+	}
+	anns[annKey] = annVal
+	return marshalYAML(doc)
 }
 
 func extractContainers(doc map[string]any) []map[string]any {

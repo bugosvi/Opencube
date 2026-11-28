@@ -45,11 +45,12 @@ type Principal struct {
 }
 
 type Claims struct {
-	Email     string `json:"email,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Role      Role   `json:"role"`
-	TenantID  string `json:"tenant_id,omitempty"`
-	ClusterID string `json:"cluster_id,omitempty"`
+	Email      string `json:"email,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Role       Role   `json:"role"`
+	TenantID   string `json:"tenant_id,omitempty"`
+	ClusterID  string `json:"cluster_id,omitempty"`
+	AuthMethod string `json:"auth_method,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -57,6 +58,7 @@ type OIDCProviderConfig struct {
 	Name           string   `json:"name" yaml:"name"`
 	IssuerURL      string   `json:"issuer_url" yaml:"issuer_url"`
 	ClientID       string   `json:"client_id" yaml:"client_id"`
+	ClientSecret   string   `json:"client_secret,omitempty" yaml:"client_secret,omitempty"`
 	RoleClaim      string   `json:"role_claim,omitempty" yaml:"role_claim,omitempty"`
 	GroupsClaim    string   `json:"groups_claim,omitempty" yaml:"groups_claim,omitempty"`
 	AdminGroups    []string `json:"admin_groups,omitempty" yaml:"admin_groups,omitempty"`
@@ -69,6 +71,7 @@ type Config struct {
 	EnableDevOIDC     bool
 	OIDCIssuerURL     string
 	OIDCClientID      string
+	OIDCClientSecret  string
 	OIDCProviders     []OIDCProviderConfig
 	SPIFFETrustDomain string
 	SPIFFEJWKSURL     string
@@ -94,6 +97,7 @@ type Authenticator struct {
 	oidcCaches    map[string]*jwksKeySetCache
 	spiffeKeys    map[string]crypto.PublicKey
 	spiffeCache   *jwksKeySetCache
+	pkce          *pkceManager
 }
 
 const (
@@ -173,9 +177,10 @@ func NewAuthenticator(cfg Config) (*Authenticator, error) {
 		}
 		normIss := normalizeIssuerURL(cfg.OIDCIssuerURL)
 		primary := OIDCProviderConfig{
-			Name:      "primary",
-			IssuerURL: normIss,
-			ClientID:  strings.TrimSpace(cfg.OIDCClientID),
+			Name:         "primary",
+			IssuerURL:    normIss,
+			ClientID:     strings.TrimSpace(cfg.OIDCClientID),
+			ClientSecret: strings.TrimSpace(cfg.OIDCClientSecret),
 		}
 		providersMap[normIss] = primary
 		oidcCaches[normIss] = &jwksKeySetCache{keys: make(map[string]crypto.PublicKey)}
@@ -199,10 +204,15 @@ func NewAuthenticator(cfg Config) (*Authenticator, error) {
 		if name == "" {
 			name = fmt.Sprintf("idp-%d", i+1)
 		}
+		secret := strings.TrimSpace(rawProv.ClientSecret)
+		if secret == "" && implicitPrimaryIssuer != "" && iss == implicitPrimaryIssuer {
+			secret = strings.TrimSpace(cfg.OIDCClientSecret)
+		}
 		p := OIDCProviderConfig{
 			Name:           name,
 			IssuerURL:      iss,
 			ClientID:       cid,
+			ClientSecret:   secret,
 			RoleClaim:      strings.TrimSpace(rawProv.RoleClaim),
 			GroupsClaim:    strings.TrimSpace(rawProv.GroupsClaim),
 			AdminGroups:    trimStringSlice(rawProv.AdminGroups),
@@ -263,6 +273,7 @@ func NewAuthenticator(cfg Config) (*Authenticator, error) {
 		oidcCaches:    oidcCaches,
 		spiffeKeys:    spiffeKeys,
 		spiffeCache:   &jwksKeySetCache{keys: make(map[string]crypto.PublicKey)},
+		pkce:          newPKCEManager(),
 	}, nil
 }
 
@@ -283,6 +294,9 @@ func (a *Authenticator) ConfiguredOIDCProviders() []OIDCProviderConfig {
 	}
 	out := make([]OIDCProviderConfig, len(a.oidcOrder))
 	copy(out, a.oidcOrder)
+	for i := range out {
+		out[i].ClientSecret = ""
+	}
 	return out
 }
 
@@ -382,10 +396,11 @@ func (a *Authenticator) IssueUserTokenWithTenant(subject, email, name string, ro
 	}
 	now := time.Now().UTC()
 	claims := Claims{
-		Email:    email,
-		Name:     name,
-		Role:     role,
-		TenantID: tid,
+		Email:      email,
+		Name:       name,
+		Role:       role,
+		TenantID:   tid,
+		AuthMethod: "dev-oidc",
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    localIssuer,
 			Subject:   subject,
@@ -396,6 +411,52 @@ func (a *Authenticator) IssueUserTokenWithTenant(subject, email, name string, ro
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return tok.SignedString(a.cfg.SigningSecret)
+}
+
+// IssueOIDCPKCESessionToken mints a Hub-signed human session JWT after a completed
+// corporate OIDC Authorization Code + PKCE login. Unlike dev-oidc tokens, these
+// session tokens remain valid when EnableDevOIDC is false.
+func (a *Authenticator) IssueOIDCPKCESessionToken(principal *Principal, ttl time.Duration) (string, time.Time, error) {
+	if principal == nil || strings.TrimSpace(principal.ActorID) == "" {
+		return "", time.Time{}, errors.New("principal with non-empty actor_id is required")
+	}
+	switch principal.Role {
+	case RoleAdmin, RoleOperator, RoleViewer:
+	default:
+		return "", time.Time{}, fmt.Errorf("invalid OIDC PKCE session role %q", principal.Role)
+	}
+	tid := strings.ToLower(strings.TrimSpace(principal.TenantID))
+	if tid == "" {
+		tid = domain.DefaultTenantID
+	}
+	if err := domain.ValidateDNS1123Label(tid); err != nil {
+		return "", time.Time{}, fmt.Errorf("invalid tenant_id: %w", err)
+	}
+	if ttl <= 0 {
+		ttl = 8 * time.Hour
+	}
+	now := time.Now().UTC()
+	exp := now.Add(ttl)
+	claims := Claims{
+		Email:      principal.Email,
+		Name:       principal.Name,
+		Role:       principal.Role,
+		TenantID:   tid,
+		AuthMethod: "oidc-pkce",
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    localIssuer,
+			Subject:   strings.TrimSpace(principal.ActorID),
+			Audience:  jwt.ClaimStrings{"opencube-hub"},
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(exp),
+		},
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := tok.SignedString(a.cfg.SigningSecret)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return signed, exp, nil
 }
 
 // IssueClusterAgentToken mints a short-lived or enrollment token strictly bound to one cluster ID.
@@ -454,7 +515,7 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 		return nil, fmt.Errorf("malformed jwt: %w", err)
 	}
 
-	// Path 1: Hub-signed token (scoped cluster agent token or Dev OIDC user token)
+	// Path 1: Hub-signed token (scoped cluster agent token, OIDC PKCE session token, or Dev OIDC user token)
 	if unverified.Issuer == localIssuer {
 		var claims Claims
 		parsed, err := jwt.ParseWithClaims(rawToken, &claims, func(t *jwt.Token) (any, error) {
@@ -471,9 +532,6 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 		if err != nil || !parsed.Valid {
 			return nil, fmt.Errorf("invalid token: %w", err)
 		}
-		if claims.Role != RoleAgent && !a.cfg.EnableDevOIDC {
-			return nil, errors.New("dev OIDC user tokens are disabled")
-		}
 		if claims.Role == RoleAgent {
 			return &Principal{
 				ActorID:    claims.Subject,
@@ -485,12 +543,25 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 				AuthMethod: "hub-agent-token",
 			}, nil
 		}
+		isPKCE := claims.AuthMethod == "oidc-pkce"
+		if !isPKCE && !a.cfg.EnableDevOIDC {
+			return nil, errors.New("dev OIDC user tokens are disabled")
+		}
+		switch claims.Role {
+		case RoleAdmin, RoleOperator, RoleViewer:
+		default:
+			return nil, fmt.Errorf("invalid user role %q in token", claims.Role)
+		}
 		tid := strings.ToLower(strings.TrimSpace(claims.TenantID))
 		if tid == "" {
 			tid = domain.DefaultTenantID
 		}
 		if err := domain.ValidateDNS1123Label(tid); err != nil {
 			return nil, fmt.Errorf("invalid tenant_id claim: %w", err)
+		}
+		authMethod := "dev-oidc"
+		if isPKCE {
+			authMethod = "oidc-pkce"
 		}
 		return &Principal{
 			ActorID:    claims.Subject,
@@ -499,7 +570,7 @@ func (a *Authenticator) VerifyBearerToken(ctx context.Context, rawToken string) 
 			Role:       claims.Role,
 			TenantID:   tid,
 			Issuer:     claims.Issuer,
-			AuthMethod: "dev-oidc",
+			AuthMethod: authMethod,
 		}, nil
 	}
 

@@ -47,10 +47,46 @@ export function ProposalStatusPill({ status }: { status: Proposal['status'] }) {
     denied: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
     rejected: 'bg-slate-700/40 text-slate-300 border-slate-600/60',
     failed: 'bg-rose-500/20 text-rose-200 border-rose-500/40',
+    rolled_back: 'bg-purple-500/15 text-purple-300 border-purple-500/35',
   };
   return (
     <span className={`px-2 py-0.5 rounded text-[10px] uppercase tracking-wider font-semibold border ${styles[status] || styles.proposed}`}>
-      {status}
+      {status === 'rolled_back' ? 'rolled back' : status}
+    </span>
+  );
+}
+
+export function DataSourceBadge({
+  connected,
+  dataSource,
+  compact = false,
+}: {
+  connected?: boolean;
+  dataSource?: string;
+  compact?: boolean;
+}) {
+  const isLive = connected || dataSource === 'live-tunnel';
+  return (
+    <span
+      title={
+        isLive
+          ? 'Live outbound reverse tunnel active — querying real spoke Kubernetes API'
+          : 'Agent reverse tunnel offline — serving declarative GitOps projection'
+      }
+      className={`inline-flex items-center gap-1.5 rounded-full font-medium border ${
+        compact ? 'px-2 py-0.5 text-[10px]' : 'px-2.5 py-0.5 text-[11px]'
+      } ${
+        isLive
+          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+          : 'bg-sky-500/10 text-sky-300 border-sky-500/25'
+      }`}
+    >
+      <span
+        className={`w-1.5 h-1.5 rounded-full ${
+          isLive ? 'bg-emerald-400 animate-pulse' : 'bg-sky-400'
+        }`}
+      />
+      {isLive ? 'Live Tunnel' : 'GitOps Projection'}
     </span>
   );
 }

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bugosvi/Opencube/internal/domain"
@@ -45,6 +46,10 @@ type Config struct {
 	MonitoringURL         string
 	PollInterval          time.Duration
 	InsecureSkipTLSVerify bool
+	DisableTunnel         bool
+	TunnelMaxBackoff      time.Duration
+	TunnelIdleTimeout     time.Duration
+	TunnelConcurrency     int
 	HTTPClient            *http.Client
 	KubeHTTPClient        *http.Client
 }
@@ -250,11 +255,22 @@ func (rt *Runtime) Run(ctx context.Context) error {
 	if err := rt.RunOnce(ctx); err != nil {
 		return err
 	}
+
+	var tunnelWG sync.WaitGroup
+	if !rt.cfg.DisableTunnel {
+		tunnelWG.Add(1)
+		go func() {
+			defer tunnelWG.Done()
+			rt.RunTunnel(ctx)
+		}()
+	}
+
 	ticker := time.NewTicker(rt.cfg.PollInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			tunnelWG.Wait()
 			return nil
 		case <-ticker.C:
 			if err := rt.RunOnce(ctx); err != nil {

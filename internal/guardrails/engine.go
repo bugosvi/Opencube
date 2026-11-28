@@ -357,6 +357,7 @@ func matchesAllowlistedRunbook(allowlist []string, action, ruleID string) bool {
 	}
 	action = strings.TrimSpace(action)
 	ruleID = strings.TrimSpace(ruleID)
+	ruleName := strings.TrimPrefix(ruleID, "runbook:")
 	for _, entry := range allowlist {
 		entry = strings.TrimSpace(entry)
 		if entry == "" || entry == "*" {
@@ -365,7 +366,7 @@ func matchesAllowlistedRunbook(allowlist []string, action, ruleID string) bool {
 		if action != "" && strings.EqualFold(entry, action) {
 			return true
 		}
-		if ruleID != "" && strings.EqualFold(entry, ruleID) {
+		if ruleID != "" && (strings.EqualFold(entry, ruleID) || strings.EqualFold(entry, ruleName)) {
 			return true
 		}
 	}

@@ -24,12 +24,50 @@ var (
 	ErrTenantHasResources     = errors.New("cannot delete tenant while clusters are still assigned to it")
 	ErrInvalidProposalState    = errors.New("proposal is not in proposed state")
 	ErrDuplicateApproval       = errors.New("operator has already approved this proposal")
-	ErrDuplicateOpenProposal   = errors.New("an open proposal already exists for this workload and action")
-	ErrPolicyOwnershipConflict = errors.New("policy ownership conflict: forbidden cross-tenant or platform-global policy modification")
+	ErrDuplicateOpenProposal    = errors.New("an open proposal already exists for this workload and action")
+	ErrPolicyOwnershipConflict  = errors.New("policy ownership conflict: forbidden cross-tenant or platform-global policy modification")
+	ErrRunbookOwnershipConflict = errors.New("runbook ownership conflict: forbidden cross-tenant runbook modification")
+	ErrProposalAlreadyRolledBack = errors.New("proposal is already rolled back or not eligible for rollback")
 )
 
-type Store struct {
-	db *sql.DB
+type sqlCore struct {
+	db         *sql.DB
+	isPostgres bool
+}
+
+func (s *sqlCore) bind(query string) string {
+	if s.isPostgres {
+		return RebindDollar(query)
+	}
+	return query
+}
+
+func (s *sqlCore) exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return s.db.ExecContext(ctx, s.bind(query), args...)
+}
+
+func (s *sqlCore) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return s.db.QueryContext(ctx, s.bind(query), args...)
+}
+
+func (s *sqlCore) queryRow(ctx context.Context, query string, args ...any) *sql.Row {
+	return s.db.QueryRowContext(ctx, s.bind(query), args...)
+}
+
+func (s *sqlCore) txExec(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	return tx.ExecContext(ctx, s.bind(query), args...)
+}
+
+func (s *sqlCore) txQuery(ctx context.Context, tx *sql.Tx, query string, args ...any) (*sql.Rows, error) {
+	return tx.QueryContext(ctx, s.bind(query), args...)
+}
+
+func (s *sqlCore) txQueryRow(ctx context.Context, tx *sql.Tx, query string, args ...any) *sql.Row {
+	return tx.QueryRowContext(ctx, s.bind(query), args...)
+}
+
+type SQLiteStore struct {
+	sqlCore
 }
 
 func applySQLiteDSNPragmas(dsn string) string {
@@ -46,13 +84,13 @@ func applySQLiteDSNPragmas(dsn string) string {
 	return dsn + "?" + pragmas
 }
 
-func NewSQLiteStore(dsn string) (*Store, error) {
+func NewSQLiteStore(dsn string) (*SQLiteStore, error) {
 	db, err := sql.Open("sqlite", applySQLiteDSNPragmas(dsn))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &SQLiteStore{sqlCore: sqlCore{db: db}}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -60,7 +98,7 @@ func NewSQLiteStore(dsn string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error {
+func (s *sqlCore) Close() error {
 	return s.db.Close()
 }
 
@@ -68,7 +106,7 @@ func NewID(prefix string) string {
 	return fmt.Sprintf("%s-%s", prefix, uuid.NewString()[:8])
 }
 
-func (s *Store) migrate() error {
+func (s *SQLiteStore) migrate() error {
 	schema := `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -237,6 +275,35 @@ CREATE TABLE IF NOT EXISTS proposals (
 	monitoring_url TEXT NOT NULL DEFAULT '',
 	argo_ui_url TEXT NOT NULL DEFAULT '',
 	actor_id TEXT NOT NULL,
+	merged_at TEXT NOT NULL DEFAULT '',
+	soak_until TEXT NOT NULL DEFAULT '',
+	verified_at TEXT NOT NULL DEFAULT '',
+	verified_by TEXT NOT NULL DEFAULT '',
+	rolled_back_at TEXT NOT NULL DEFAULT '',
+	rollback_commit_sha TEXT NOT NULL DEFAULT '',
+	rollback_pr_url TEXT NOT NULL DEFAULT '',
+	rollback_reason TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runbooks (
+	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	cluster_id TEXT NOT NULL DEFAULT '',
+	signal_types_json TEXT NOT NULL DEFAULT '[]',
+	namespace_pattern TEXT NOT NULL DEFAULT '*',
+	action TEXT NOT NULL,
+	patch_strategy TEXT NOT NULL DEFAULT 'auto',
+	patch_params_json TEXT NOT NULL DEFAULT '{}',
+	confidence REAL NOT NULL DEFAULT 0.90,
+	priority INTEGER NOT NULL DEFAULT 100,
+	signature TEXT NOT NULL DEFAULT '',
+	signature_verified INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -309,6 +376,14 @@ END;
 		{"proposals", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"proposals", "coordination_id", "TEXT NOT NULL DEFAULT ''"},
 		{"proposals", "is_canary", "INTEGER NOT NULL DEFAULT 0"},
+		{"proposals", "merged_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "soak_until", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "verified_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "verified_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rolled_back_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_commit_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_pr_url", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"audit_events", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
 	}
 	for _, col := range upgradedColumns {
@@ -338,6 +413,8 @@ END;
 		`CREATE INDEX IF NOT EXISTS idx_proposals_tenant_id ON proposals(tenant_id, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_coordination_id ON proposals(coordination_id) WHERE coordination_id != ''`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_autogit_cooldown ON proposals(cluster_id, namespace, resource_name, action, effect, status, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_proposals_soak ON proposals(cluster_id, namespace, resource_name, status, soak_until)`,
+		`CREATE INDEX IF NOT EXISTS idx_runbooks_tenant_enabled ON runbooks(tenant_id, enabled, priority DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_sidecar_bindings_cluster ON sidecar_bindings(cluster_id, namespace, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_cluster_seq ON audit_events(cluster_id, seq DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_proposal_seq ON audit_events(proposal_id, seq DESC)`,
@@ -351,7 +428,7 @@ END;
 	return nil
 }
 
-func (s *Store) ensureColumn(table, column, colDef string) error {
+func (s *SQLiteStore) ensureColumn(table, column, colDef string) error {
 	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
 		return fmt.Errorf("inspect table_info(%s): %w", table, err)
@@ -403,7 +480,7 @@ func normTenant(id string) string {
 	return id
 }
 
-func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
+func (s *sqlCore) CreateTenant(ctx context.Context, t *domain.Tenant) error {
 	if err := t.Validate(); err != nil {
 		return err
 	}
@@ -418,7 +495,7 @@ func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO tenants (id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, t.ID, t.Name, t.Slug, t.GlobalPolicyRepoURL, string(orgsJSON), t.MaxClusters, fmtTime(t.CreatedAt))
@@ -436,9 +513,9 @@ func scanTenant(scanner interface{ Scan(dest ...any) error }) (domain.Tenant, er
 	return t, nil
 }
 
-func (s *Store) GetTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
+func (s *sqlCore) GetTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
 	key := strings.ToLower(strings.TrimSpace(idOrSlug))
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
 		FROM tenants WHERE id = ? OR slug = ?
 	`, key, key)
@@ -452,8 +529,8 @@ func (s *Store) GetTenant(ctx context.Context, idOrSlug string) (*domain.Tenant,
 	return &t, nil
 }
 
-func (s *Store) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *sqlCore) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
+	rows, err := s.query(ctx, `
 		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
 		FROM tenants ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at ASC
 	`)
@@ -472,7 +549,7 @@ func (s *Store) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
+func (s *sqlCore) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
 	key := strings.ToLower(strings.TrimSpace(idOrSlug))
 	if key == domain.DefaultTenantID {
 		return nil, ErrDefaultTenantProtected
@@ -483,7 +560,7 @@ func (s *Store) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tena
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRowContext(ctx, `
+	row := s.txQueryRow(ctx, tx, `
 		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
 		FROM tenants WHERE id = ? OR slug = ?
 	`, key, key)
@@ -499,17 +576,17 @@ func (s *Store) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tena
 	}
 
 	var clusterCount int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, t.ID).Scan(&clusterCount); err != nil {
+	if err := s.txQueryRow(ctx, tx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, t.ID).Scan(&clusterCount); err != nil {
 		return nil, err
 	}
 	if clusterCount > 0 {
 		return nil, ErrTenantHasResources
 	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE tenant_id = ?`, t.ID); err != nil {
+	if _, err := s.txExec(ctx, tx, `DELETE FROM policies WHERE tenant_id = ?`, t.ID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM tenants WHERE id = ?`, t.ID); err != nil {
+	if _, err := s.txExec(ctx, tx, `DELETE FROM tenants WHERE id = ?`, t.ID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -518,7 +595,7 @@ func (s *Store) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tena
 	return &t, nil
 }
 
-func (s *Store) CreateCluster(ctx context.Context, c *domain.Cluster) error {
+func (s *sqlCore) CreateCluster(ctx context.Context, c *domain.Cluster) error {
 	if c.ID == "" {
 		c.ID = NewID("cls")
 	}
@@ -543,15 +620,15 @@ func (s *Store) CreateCluster(ctx context.Context, c *domain.Cluster) error {
 		}
 		capiSpecJSON = string(raw)
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO clusters (id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, c.ID, c.TenantID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.RancherClusterID, c.RancherUIURL, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt))
 	return err
 }
 
-func (s *Store) UpdateClusterStatus(ctx context.Context, clusterID, status string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE clusters SET status = ?, updated_at = ? WHERE id = ?`, status, fmtTime(time.Now().UTC()), clusterID)
+func (s *sqlCore) UpdateClusterStatus(ctx context.Context, clusterID, status string) error {
+	res, err := s.exec(ctx, `UPDATE clusters SET status = ?, updated_at = ? WHERE id = ?`, status, fmtTime(time.Now().UTC()), clusterID)
 	if err != nil {
 		return err
 	}
@@ -562,7 +639,7 @@ func (s *Store) UpdateClusterStatus(ctx context.Context, clusterID, status strin
 	return nil
 }
 
-func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *domain.Cluster, gb *domain.GitBinding, ab *domain.ArgoBinding, defPol *domain.GuardrailPolicy) error {
+func (s *sqlCore) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *domain.Cluster, gb *domain.GitBinding, ab *domain.ArgoBinding, defPol *domain.GuardrailPolicy) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -571,7 +648,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 
 	if singleClusterMode {
 		var cnt int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&cnt); err != nil {
+		if err := s.txQueryRow(ctx, tx, `SELECT COUNT(*) FROM clusters`).Scan(&cnt); err != nil {
 			return err
 		}
 		if cnt >= 1 {
@@ -581,7 +658,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 
 	c.TenantID = normTenant(c.TenantID)
 	var maxClusters int
-	if err := tx.QueryRowContext(ctx, `SELECT max_clusters FROM tenants WHERE id = ?`, c.TenantID).Scan(&maxClusters); err != nil {
+	if err := s.txQueryRow(ctx, tx, `SELECT max_clusters FROM tenants WHERE id = ?`, c.TenantID).Scan(&maxClusters); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: tenant %q", ErrNotFound, c.TenantID)
 		}
@@ -589,7 +666,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 	}
 	if maxClusters > 0 {
 		var tenantCnt int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, c.TenantID).Scan(&tenantCnt); err != nil {
+		if err := s.txQueryRow(ctx, tx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, c.TenantID).Scan(&tenantCnt); err != nil {
 			return err
 		}
 		if tenantCnt >= maxClusters {
@@ -620,7 +697,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		}
 		capiSpecJSON = string(raw)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := s.txExec(ctx, tx, `
 		INSERT INTO clusters (id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, c.ID, c.TenantID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.RancherClusterID, c.RancherUIURL, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt)); err != nil {
@@ -635,7 +712,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		if gb.CreatedAt.IsZero() {
 			gb.CreatedAt = now
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			INSERT INTO git_bindings (id, cluster_id, provider, topology, repo_url, repo_owner, repo_name, local_path, base_branch, manifest_root, policy_repo_url, app_identity, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(cluster_id) DO UPDATE SET
@@ -666,7 +743,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		if ab.HealthStatus == "" {
 			ab.HealthStatus = "Unknown"
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			INSERT INTO argo_bindings (id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(cluster_id) DO UPDATE SET
@@ -706,14 +783,14 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 			return err
 		}
 		var existingOwner string
-		if err := tx.QueryRowContext(ctx, `SELECT tenant_id FROM policies WHERE name = ?`, defPol.Name).Scan(&existingOwner); err == nil {
+		if err := s.txQueryRow(ctx, tx, `SELECT tenant_id FROM policies WHERE name = ?`, defPol.Name).Scan(&existingOwner); err == nil {
 			if normTenant(existingOwner) != c.TenantID {
 				defPol.Name = fmt.Sprintf("%s-%s", defPol.Name, c.ID)
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			INSERT INTO policies (id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(name) DO UPDATE SET
@@ -735,17 +812,17 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 	return tx.Commit()
 }
 
-func (s *Store) DeleteCluster(ctx context.Context, id string) error {
+func (s *sqlCore) DeleteCluster(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE cluster_id = ?`, id); err != nil {
+	if _, err := s.txExec(ctx, tx, `DELETE FROM policies WHERE cluster_id = ?`, id); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM clusters WHERE id = ?`, id)
+	res, err := s.txExec(ctx, tx, `DELETE FROM clusters WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -756,8 +833,8 @@ func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-func (s *Store) GetCluster(ctx context.Context, idOrName string) (*domain.Cluster, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetCluster(ctx context.Context, idOrName string) (*domain.Cluster, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
 		FROM clusters WHERE id = ? OR name = ?
 	`, idOrName, idOrName)
@@ -792,11 +869,11 @@ func (s *Store) GetCluster(ctx context.Context, idOrName string) (*domain.Cluste
 	return &c, nil
 }
 
-func (s *Store) ListClusters(ctx context.Context) ([]domain.Cluster, error) {
+func (s *sqlCore) ListClusters(ctx context.Context) ([]domain.Cluster, error) {
 	return s.ListClustersByTenant(ctx, "")
 }
 
-func (s *Store) ListClustersByTenant(ctx context.Context, tenantID string) ([]domain.Cluster, error) {
+func (s *sqlCore) ListClustersByTenant(ctx context.Context, tenantID string) ([]domain.Cluster, error) {
 	query := `
 		SELECT id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
 		FROM clusters
@@ -807,7 +884,7 @@ func (s *Store) ListClustersByTenant(ctx context.Context, tenantID string) ([]do
 		args = append(args, normTenant(tenantID))
 	}
 	query += ` ORDER BY created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -849,14 +926,14 @@ func (s *Store) ListClustersByTenant(ctx context.Context, tenantID string) ([]do
 	return list, nil
 }
 
-func (s *Store) UpsertGitBinding(ctx context.Context, gb *domain.GitBinding) error {
+func (s *sqlCore) UpsertGitBinding(ctx context.Context, gb *domain.GitBinding) error {
 	if gb.ID == "" {
 		gb.ID = NewID("git")
 	}
 	if gb.CreatedAt.IsZero() {
 		gb.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO git_bindings (id, cluster_id, provider, topology, repo_url, repo_owner, repo_name, local_path, base_branch, manifest_root, policy_repo_url, app_identity, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cluster_id) DO UPDATE SET
@@ -874,8 +951,8 @@ func (s *Store) UpsertGitBinding(ctx context.Context, gb *domain.GitBinding) err
 	return err
 }
 
-func (s *Store) GetGitBindingByCluster(ctx context.Context, clusterID string) (*domain.GitBinding, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetGitBindingByCluster(ctx context.Context, clusterID string) (*domain.GitBinding, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, provider, topology, repo_url, repo_owner, repo_name, local_path, base_branch, manifest_root, policy_repo_url, app_identity, created_at
 		FROM git_bindings WHERE cluster_id = ?
 	`, clusterID)
@@ -893,11 +970,11 @@ func (s *Store) GetGitBindingByCluster(ctx context.Context, clusterID string) (*
 	return &gb, nil
 }
 
-func (s *Store) ListGitBindings(ctx context.Context) ([]domain.GitBinding, error) {
+func (s *sqlCore) ListGitBindings(ctx context.Context) ([]domain.GitBinding, error) {
 	return s.ListGitBindingsByTenant(ctx, "")
 }
 
-func (s *Store) ListGitBindingsByTenant(ctx context.Context, tenantID string) ([]domain.GitBinding, error) {
+func (s *sqlCore) ListGitBindingsByTenant(ctx context.Context, tenantID string) ([]domain.GitBinding, error) {
 	query := `
 		SELECT gb.id, gb.cluster_id, gb.provider, gb.topology, gb.repo_url, gb.repo_owner, gb.repo_name, gb.local_path, gb.base_branch, gb.manifest_root, gb.policy_repo_url, gb.app_identity, gb.created_at
 		FROM git_bindings gb
@@ -908,7 +985,7 @@ func (s *Store) ListGitBindingsByTenant(ctx context.Context, tenantID string) ([
 		args = append(args, normTenant(tenantID))
 	}
 	query += ` ORDER BY gb.created_at ASC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -928,7 +1005,7 @@ func (s *Store) ListGitBindingsByTenant(ctx context.Context, tenantID string) ([
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertArgoBinding(ctx context.Context, ab *domain.ArgoBinding) error {
+func (s *sqlCore) UpsertArgoBinding(ctx context.Context, ab *domain.ArgoBinding) error {
 	if ab.ID == "" {
 		ab.ID = NewID("argo")
 	}
@@ -939,7 +1016,7 @@ func (s *Store) UpsertArgoBinding(ctx context.Context, ab *domain.ArgoBinding) e
 	if ab.HealthStatus == "" {
 		ab.HealthStatus = "Unknown"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO argo_bindings (id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cluster_id) DO UPDATE SET
@@ -956,8 +1033,8 @@ func (s *Store) UpsertArgoBinding(ctx context.Context, ab *domain.ArgoBinding) e
 	return err
 }
 
-func (s *Store) GetArgoBindingByCluster(ctx context.Context, clusterID string) (*domain.ArgoBinding, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetArgoBindingByCluster(ctx context.Context, clusterID string) (*domain.ArgoBinding, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at
 		FROM argo_bindings WHERE cluster_id = ?
 	`, clusterID)
@@ -973,11 +1050,11 @@ func (s *Store) GetArgoBindingByCluster(ctx context.Context, clusterID string) (
 	return &ab, nil
 }
 
-func (s *Store) ListArgoBindings(ctx context.Context) ([]domain.ArgoBinding, error) {
+func (s *sqlCore) ListArgoBindings(ctx context.Context) ([]domain.ArgoBinding, error) {
 	return s.ListArgoBindingsByTenant(ctx, "")
 }
 
-func (s *Store) ListArgoBindingsByTenant(ctx context.Context, tenantID string) ([]domain.ArgoBinding, error) {
+func (s *sqlCore) ListArgoBindingsByTenant(ctx context.Context, tenantID string) ([]domain.ArgoBinding, error) {
 	query := `
 		SELECT ab.id, ab.cluster_id, ab.mode, ab.server_url, ab.application_name, ab.app_project, ab.sync_status, ab.health_status, ab.last_synced_rev, ab.argo_ui_url, ab.updated_at
 		FROM argo_bindings ab
@@ -988,7 +1065,7 @@ func (s *Store) ListArgoBindingsByTenant(ctx context.Context, tenantID string) (
 		args = append(args, normTenant(tenantID))
 	}
 	query += ` ORDER BY ab.updated_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1009,7 +1086,7 @@ func (s *Store) ListArgoBindingsByTenant(ctx context.Context, tenantID string) (
 // UpsertPolicyChecked atomically checks ownership of BOTH p.ID and p.Name inside a transaction
 // before inserting or updating, preventing cross-tenant overwrites and unauthorized modification
 // of platform-global policies.
-func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPolicy, actorTenantID string, isAdmin bool) error {
+func (s *sqlCore) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPolicy, actorTenantID string, isAdmin bool) error {
 	p.TenantID = normTenant(p.TenantID)
 	actorTID := normTenant(actorTenantID)
 
@@ -1056,7 +1133,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 		var m existingPolicyMeta
 		var scopeStr string
 		q := fmt.Sprintf(`SELECT id, tenant_id, name, scope FROM policies WHERE %s = ?`, col)
-		err := tx.QueryRowContext(ctx, q, val).Scan(&m.id, &m.tenantID, &m.name, &scopeStr)
+		err := s.txQueryRow(ctx, tx, q, val).Scan(&m.id, &m.tenantID, &m.name, &scopeStr)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -1113,7 +1190,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 			return fmt.Errorf("%w: policy name %q is already owned by another policy (%s)", ErrPolicyOwnershipConflict, p.Name, byName.id)
 		}
 		targetID = byID.id
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			UPDATE policies SET
 				name = ?,
 				description = ?,
@@ -1132,7 +1209,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 		}
 	case byName != nil:
 		targetID = byName.id
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			UPDATE policies SET
 				description = ?,
 				scope = ?,
@@ -1153,7 +1230,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 			p.ID = NewID("pol")
 		}
 		targetID = p.ID
-		if _, err := tx.ExecContext(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			INSERT INTO policies (id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, targetID, p.TenantID, p.Name, p.Description, string(p.Scope), p.ClusterID, p.Namespace, p.Priority, string(matchJSON), string(p.Effect), string(constraintsJSON), p.Escalation, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt)); err != nil {
@@ -1161,7 +1238,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 		}
 	}
 
-	row := tx.QueryRowContext(ctx, `
+	row := s.txQueryRow(ctx, tx, `
 		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
 		FROM policies WHERE id = ?
 	`, targetID)
@@ -1176,7 +1253,7 @@ func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPoli
 	return nil
 }
 
-func (s *Store) UpsertPolicy(ctx context.Context, p *domain.GuardrailPolicy) error {
+func (s *sqlCore) UpsertPolicy(ctx context.Context, p *domain.GuardrailPolicy) error {
 	return s.UpsertPolicyChecked(ctx, p, normTenant(p.TenantID), true)
 }
 
@@ -1196,8 +1273,8 @@ func scanPolicyRow(scanner interface{ Scan(dest ...any) error }) (domain.Guardra
 	return p, nil
 }
 
-func (s *Store) GetPolicy(ctx context.Context, idOrName string) (*domain.GuardrailPolicy, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetPolicy(ctx context.Context, idOrName string) (*domain.GuardrailPolicy, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
 		FROM policies WHERE id = ? OR name = ?
 	`, idOrName, idOrName)
@@ -1211,11 +1288,11 @@ func (s *Store) GetPolicy(ctx context.Context, idOrName string) (*domain.Guardra
 	return &p, nil
 }
 
-func (s *Store) ListPolicies(ctx context.Context, clusterID string) ([]domain.GuardrailPolicy, error) {
+func (s *sqlCore) ListPolicies(ctx context.Context, clusterID string) ([]domain.GuardrailPolicy, error) {
 	return s.ListPoliciesByTenant(ctx, "", clusterID, false)
 }
 
-func (s *Store) ListPoliciesByTenant(ctx context.Context, tenantID, clusterID string, includeGlobalDefault bool) ([]domain.GuardrailPolicy, error) {
+func (s *sqlCore) ListPoliciesByTenant(ctx context.Context, tenantID, clusterID string, includeGlobalDefault bool) ([]domain.GuardrailPolicy, error) {
 	query := `
 		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
 		FROM policies WHERE 1=1
@@ -1237,7 +1314,7 @@ func (s *Store) ListPoliciesByTenant(ctx context.Context, tenantID, clusterID st
 	}
 	query += ` ORDER BY priority DESC, created_at ASC`
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1255,12 +1332,12 @@ func (s *Store) ListPoliciesByTenant(ctx context.Context, tenantID, clusterID st
 
 // ListPoliciesForCluster returns policies governing target cluster evaluation:
 // policies owned by the cluster's tenant (matching cluster_id or tenant-wide) plus platform-global policies in 'default'.
-func (s *Store) ListPoliciesForCluster(ctx context.Context, tenantID, clusterID string) ([]domain.GuardrailPolicy, error) {
+func (s *sqlCore) ListPoliciesForCluster(ctx context.Context, tenantID, clusterID string) ([]domain.GuardrailPolicy, error) {
 	return s.ListPoliciesByTenant(ctx, normTenant(tenantID), clusterID, true)
 }
 
-func (s *Store) DeletePolicy(ctx context.Context, idOrName string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM policies WHERE id = ? OR name = ?`, idOrName, idOrName)
+func (s *sqlCore) DeletePolicy(ctx context.Context, idOrName string) error {
+	res, err := s.exec(ctx, `DELETE FROM policies WHERE id = ? OR name = ?`, idOrName, idOrName)
 	if err != nil {
 		return err
 	}
@@ -1271,7 +1348,7 @@ func (s *Store) DeletePolicy(ctx context.Context, idOrName string) error {
 	return nil
 }
 
-func (s *Store) UpsertAgentStatus(ctx context.Context, as *domain.AgentStatus) error {
+func (s *sqlCore) UpsertAgentStatus(ctx context.Context, as *domain.AgentStatus) error {
 	if as.LastHeartbeatAt.IsZero() {
 		as.LastHeartbeatAt = time.Now().UTC()
 	}
@@ -1282,7 +1359,7 @@ func (s *Store) UpsertAgentStatus(ctx context.Context, as *domain.AgentStatus) e
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO agent_statuses (cluster_id, agent_id, version, service_account, spiffe_id, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cluster_id) DO UPDATE SET
@@ -1308,8 +1385,8 @@ func applyAgentStaleness(as *domain.AgentStatus, now time.Time) {
 	}
 }
 
-func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.AgentStatus, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetAgentStatus(ctx context.Context, clusterID string) (*domain.AgentStatus, error) {
+	row := s.queryRow(ctx, `
 		SELECT cluster_id, agent_id, version, service_account, spiffe_id, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at
 		FROM agent_statuses WHERE cluster_id = ?
 	`, clusterID)
@@ -1327,11 +1404,11 @@ func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.A
 	return &as, nil
 }
 
-func (s *Store) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, error) {
+func (s *sqlCore) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, error) {
 	return s.ListAgentStatusesByTenant(ctx, "")
 }
 
-func (s *Store) ListAgentStatusesByTenant(ctx context.Context, tenantID string) ([]domain.AgentStatus, error) {
+func (s *sqlCore) ListAgentStatusesByTenant(ctx context.Context, tenantID string) ([]domain.AgentStatus, error) {
 	query := `
 		SELECT a.cluster_id, a.agent_id, a.version, a.service_account, a.spiffe_id, a.status, a.k8s_version, a.node_count, a.watched_signals_json, a.last_heartbeat_at
 		FROM agent_statuses a
@@ -1342,7 +1419,7 @@ func (s *Store) ListAgentStatusesByTenant(ctx context.Context, tenantID string) 
 		args = append(args, normTenant(tenantID))
 	}
 	query += ` ORDER BY a.last_heartbeat_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1363,7 +1440,7 @@ func (s *Store) ListAgentStatusesByTenant(ctx context.Context, tenantID string) 
 	return out, rows.Err()
 }
 
-func (s *Store) CreateSignal(ctx context.Context, sig *domain.Signal) error {
+func (s *sqlCore) CreateSignal(ctx context.Context, sig *domain.Signal) error {
 	if sig.ID == "" {
 		sig.ID = NewID("sig")
 	}
@@ -1372,18 +1449,18 @@ func (s *Store) CreateSignal(ctx context.Context, sig *domain.Signal) error {
 	}
 	metricsJSON, _ := json.Marshal(sig.Metrics)
 	labelsJSON, _ := json.Marshal(sig.Labels)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO signals (id, cluster_id, source, type, severity, namespace, kind, resource_name, container_name, message, metrics_json, labels_json, monitoring_url, actor_id, observed_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, sig.ID, sig.ClusterID, sig.Source, sig.Type, string(sig.Severity), sig.Namespace, sig.Kind, sig.ResourceName, sig.ContainerName, sig.Message, string(metricsJSON), string(labelsJSON), sig.MonitoringURL, sig.ActorID, fmtTime(sig.ObservedAt))
 	return err
 }
 
-func (s *Store) ListSignals(ctx context.Context, clusterID string) ([]domain.Signal, error) {
+func (s *sqlCore) ListSignals(ctx context.Context, clusterID string) ([]domain.Signal, error) {
 	return s.ListSignalsByTenant(ctx, "", clusterID)
 }
 
-func (s *Store) ListSignalsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Signal, error) {
+func (s *sqlCore) ListSignalsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Signal, error) {
 	query := `
 		SELECT sg.id, sg.cluster_id, sg.source, sg.type, sg.severity, sg.namespace, sg.kind, sg.resource_name, sg.container_name, sg.message, sg.metrics_json, sg.labels_json, sg.monitoring_url, sg.actor_id, sg.observed_at
 		FROM signals sg
@@ -1403,7 +1480,7 @@ func (s *Store) ListSignalsByTenant(ctx context.Context, tenantID, clusterID str
 		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	query += ` ORDER BY sg.observed_at DESC LIMIT 200`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1424,11 +1501,11 @@ func (s *Store) ListSignalsByTenant(ctx context.Context, tenantID, clusterID str
 	return out, rows.Err()
 }
 
-func (s *Store) ListSignalsForWorkload(ctx context.Context, clusterID, namespace, resourceName string, limit int) ([]domain.Signal, error) {
+func (s *sqlCore) ListSignalsForWorkload(ctx context.Context, clusterID, namespace, resourceName string, limit int) ([]domain.Signal, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT id, cluster_id, source, type, severity, namespace, kind, resource_name, container_name, message, metrics_json, labels_json, monitoring_url, actor_id, observed_at
 		FROM signals
 		WHERE cluster_id = ? AND namespace = ? AND resource_name = ?
@@ -1454,8 +1531,8 @@ func (s *Store) ListSignalsForWorkload(ctx context.Context, clusterID, namespace
 	return out, rows.Err()
 }
 
-func (s *Store) CorrelateOrCreateIncident(ctx context.Context, sig *domain.Signal) (*domain.Incident, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) CorrelateOrCreateIncident(ctx context.Context, sig *domain.Signal) (*domain.Incident, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, namespace, resource_kind, resource_name, signal_type, severity, status, summary, signal_count, monitoring_url, proposal_id, rca_json, created_at, updated_at
 		FROM incidents
 		WHERE cluster_id = ? AND namespace = ? AND resource_kind = ? AND resource_name = ? AND signal_type = ? AND status != 'resolved'
@@ -1482,7 +1559,7 @@ func (s *Store) CorrelateOrCreateIncident(ctx context.Context, sig *domain.Signa
 		}
 		inc.CreatedAt = parseTime(createdAt)
 		inc.UpdatedAt = time.Now().UTC()
-		_, uerr := s.db.ExecContext(ctx, `
+		_, uerr := s.exec(ctx, `
 			UPDATE incidents SET severity = ?, signal_count = ?, summary = ?, monitoring_url = ?, updated_at = ?
 			WHERE id = ?
 		`, string(inc.Severity), inc.SignalCount, inc.Summary, inc.MonitoringURL, fmtTime(inc.UpdatedAt), inc.ID)
@@ -1508,14 +1585,14 @@ func (s *Store) CorrelateOrCreateIncident(ctx context.Context, sig *domain.Signa
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO incidents (id, cluster_id, namespace, resource_kind, resource_name, signal_type, severity, status, summary, signal_count, monitoring_url, proposal_id, rca_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
 	`, inc.ID, inc.ClusterID, inc.Namespace, inc.ResourceKind, inc.ResourceName, inc.SignalType, string(inc.Severity), inc.Status, inc.Summary, inc.SignalCount, inc.MonitoringURL, inc.ProposalID, fmtTime(inc.CreatedAt), fmtTime(inc.UpdatedAt))
 	return &inc, err
 }
 
-func (s *Store) UpdateIncidentRCA(ctx context.Context, incidentID string, rca *domain.RCAReport) error {
+func (s *sqlCore) UpdateIncidentRCA(ctx context.Context, incidentID string, rca *domain.RCAReport) error {
 	var rcaJSON string
 	if rca != nil {
 		raw, err := json.Marshal(rca)
@@ -1524,7 +1601,7 @@ func (s *Store) UpdateIncidentRCA(ctx context.Context, incidentID string, rca *d
 		}
 		rcaJSON = string(raw)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE incidents SET rca_json = ?, updated_at = ? WHERE id = ?
 	`, rcaJSON, fmtTime(time.Now().UTC()), incidentID)
 	if err != nil {
@@ -1537,18 +1614,18 @@ func (s *Store) UpdateIncidentRCA(ctx context.Context, incidentID string, rca *d
 	return nil
 }
 
-func (s *Store) UpdateIncidentProposalAndStatus(ctx context.Context, incidentID, proposalID, status string) error {
-	_, err := s.db.ExecContext(ctx, `
+func (s *sqlCore) UpdateIncidentProposalAndStatus(ctx context.Context, incidentID, proposalID, status string) error {
+	_, err := s.exec(ctx, `
 		UPDATE incidents SET proposal_id = ?, status = ?, updated_at = ? WHERE id = ?
 	`, proposalID, status, fmtTime(time.Now().UTC()), incidentID)
 	return err
 }
 
-func (s *Store) ListIncidents(ctx context.Context, clusterID string) ([]domain.Incident, error) {
+func (s *sqlCore) ListIncidents(ctx context.Context, clusterID string) ([]domain.Incident, error) {
 	return s.ListIncidentsByTenant(ctx, "", clusterID)
 }
 
-func (s *Store) ListIncidentsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Incident, error) {
+func (s *sqlCore) ListIncidentsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Incident, error) {
 	query := `
 		SELECT i.id, i.cluster_id, i.namespace, i.resource_kind, i.resource_name, i.signal_type, i.severity, i.status, i.summary, i.signal_count, i.monitoring_url, i.proposal_id, i.rca_json, i.created_at, i.updated_at
 		FROM incidents i
@@ -1568,7 +1645,7 @@ func (s *Store) ListIncidentsByTenant(ctx context.Context, tenantID, clusterID s
 		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	query += ` ORDER BY i.updated_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1594,8 +1671,8 @@ func (s *Store) ListIncidentsByTenant(ctx context.Context, tenantID, clusterID s
 	return out, rows.Err()
 }
 
-func (s *Store) GetIncident(ctx context.Context, id string) (*domain.Incident, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetIncident(ctx context.Context, id string) (*domain.Incident, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, namespace, resource_kind, resource_name, signal_type, severity, status, summary, signal_count, monitoring_url, proposal_id, rca_json, created_at, updated_at
 		FROM incidents WHERE id = ?
 	`, id)
@@ -1619,7 +1696,7 @@ func (s *Store) GetIncident(ctx context.Context, id string) (*domain.Incident, e
 	return &inc, nil
 }
 
-func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
+func (s *sqlCore) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 	if p.ID == "" {
 		p.ID = NewID("prp")
 	}
@@ -1641,25 +1718,29 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 	if p.IsCanary {
 		isCanaryInt = 1
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO proposals (
 			id, tenant_id, cluster_id, coordination_id, is_canary, incident_id, signal_id, rule_id, action, title, rationale,
 			namespace, resource_kind, resource_name, severity, replica_delta, confidence, rca_summary,
 			file_path, proposed_manifest, unified_diff,
 			policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 			status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
-			monitoring_url, argo_ui_url, actor_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			monitoring_url, argo_ui_url, actor_id,
+			merged_at, soak_until, verified_at, verified_by, rolled_back_at, rollback_commit_sha, rollback_pr_url, rollback_reason,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		p.ID, p.TenantID, p.ClusterID, p.CoordinationID, isCanaryInt, p.IncidentID, p.SignalID, p.RuleID, p.Action, p.Title, p.Rationale,
 		p.Namespace, p.ResourceKind, p.ResourceName, string(p.Severity), p.ReplicaDelta, p.Confidence, p.RCASummary,
 		p.FilePath, p.ProposedManifest, p.UnifiedDiff,
 		p.PolicyID, p.PolicyName, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(approvalsJSON),
 		string(p.Status), p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult,
-		p.MonitoringURL, p.ArgoUIURL, p.ActorID, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt),
+		p.MonitoringURL, p.ArgoUIURL, p.ActorID,
+		fmtOptTime(p.MergedAt), fmtOptTime(p.SoakUntil), fmtOptTime(p.VerifiedAt), p.VerifiedBy, fmtOptTime(p.RolledBackAt), p.RollbackCommitSHA, p.RollbackPRURL, p.RollbackReason,
+		fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt),
 	)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
+		if isDuplicateOpenProposalErr(err) {
 			return ErrDuplicateOpenProposal
 		}
 		return err
@@ -1667,7 +1748,7 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 	return nil
 }
 
-func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
+func (s *sqlCore) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 	p.UpdatedAt = time.Now().UTC()
 	approvals := p.Approvals
 	if approvals == nil {
@@ -1677,13 +1758,19 @@ func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE proposals SET
 			effect = ?, decision_reason = ?, required_reviewers = ?,
 			status = ?, approvals_json = ?, confidence = ?, rca_summary = ?, git_branch = ?, git_commit_sha = ?, pr_number = ?, pr_url = ?,
-			approved_by = ?, argo_sync_result = ?, updated_at = ?
+			approved_by = ?, argo_sync_result = ?,
+			merged_at = ?, soak_until = ?, verified_at = ?, verified_by = ?,
+			rolled_back_at = ?, rollback_commit_sha = ?, rollback_pr_url = ?, rollback_reason = ?,
+			updated_at = ?
 		WHERE id = ?
-	`, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(p.Status), string(approvalsJSON), p.Confidence, p.RCASummary, p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult, fmtTime(p.UpdatedAt), p.ID)
+	`, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(p.Status), string(approvalsJSON), p.Confidence, p.RCASummary, p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult,
+		fmtOptTime(p.MergedAt), fmtOptTime(p.SoakUntil), fmtOptTime(p.VerifiedAt), p.VerifiedBy,
+		fmtOptTime(p.RolledBackAt), p.RollbackCommitSHA, p.RollbackPRURL, p.RollbackReason,
+		fmtTime(p.UpdatedAt), p.ID)
 	if err != nil {
 		return err
 	}
@@ -1697,14 +1784,14 @@ func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 // RecordApprovalAndMaybeClaimMerge atomically records a distinct human approval for a proposed item.
 // When len(approvals) reaches RequiredReviewers, it atomically claims the transition to 'merging'
 // via UPDATE ... WHERE id = ? AND status = 'proposed' (checking RowsAffected == 1) to prevent double merges.
-func (s *Store) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID, actorID string) (*domain.Proposal, bool, error) {
+func (s *sqlCore) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID, actorID string) (*domain.Proposal, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRowContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, proposalID)
+	row := s.txQueryRow(ctx, tx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, proposalID)
 	p, err := scanProposal(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1734,7 +1821,7 @@ func (s *Store) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID
 	}
 
 	if len(p.Approvals) < required {
-		res, err := tx.ExecContext(ctx, `
+		res, err := s.txExec(ctx, tx, `
 			UPDATE proposals SET approvals_json = ?, updated_at = ?
 			WHERE id = ? AND status = 'proposed'
 		`, string(approvalsJSON), fmtTime(p.UpdatedAt), proposalID)
@@ -1751,7 +1838,7 @@ func (s *Store) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID
 		return &p, false, nil
 	}
 
-	res, err := tx.ExecContext(ctx, `
+	res, err := s.txExec(ctx, tx, `
 		UPDATE proposals SET status = 'merging', approvals_json = ?, updated_at = ?
 		WHERE id = ? AND status = 'proposed'
 	`, string(approvalsJSON), fmtTime(p.UpdatedAt), proposalID)
@@ -1770,7 +1857,7 @@ func (s *Store) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposalID
 }
 
 // RevertProposalMergeClaim rolls a failed 'merging' claim back to 'proposed' with the prior approval list.
-func (s *Store) RevertProposalMergeClaim(ctx context.Context, proposalID string, previousApprovals []string) error {
+func (s *sqlCore) RevertProposalMergeClaim(ctx context.Context, proposalID string, previousApprovals []string) error {
 	if previousApprovals == nil {
 		previousApprovals = []string{}
 	}
@@ -1778,15 +1865,15 @@ func (s *Store) RevertProposalMergeClaim(ctx context.Context, proposalID string,
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		UPDATE proposals SET status = 'proposed', approvals_json = ?, updated_at = ?
 		WHERE id = ? AND status = 'merging'
 	`, string(approvalsJSON), fmtTime(time.Now().UTC()), proposalID)
 	return err
 }
 
-func (s *Store) FindOpenProposal(ctx context.Context, clusterID, namespace, resourceName, action string) (*domain.Proposal, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) FindOpenProposal(ctx context.Context, clusterID, namespace, resourceName, action string) (*domain.Proposal, error) {
+	row := s.queryRow(ctx, `
 		SELECT `+proposalColumns+` FROM proposals
 		WHERE cluster_id = ? AND namespace = ? AND resource_name = ? AND action = ? AND status IN ('proposed', 'merging')
 		ORDER BY created_at DESC LIMIT 1
@@ -1803,8 +1890,8 @@ func (s *Store) FindOpenProposal(ctx context.Context, clusterID, namespace, reso
 
 // FindRecentAutoGitProposal returns the most recent completed auto-git proposal for the given
 // workload and action whose UpdatedAt is at or after `since`, or ErrNotFound if none exists.
-func (s *Store) FindRecentAutoGitProposal(ctx context.Context, clusterID, namespace, resourceName, action string, since time.Time) (*domain.Proposal, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func (s *sqlCore) FindRecentAutoGitProposal(ctx context.Context, clusterID, namespace, resourceName, action string, since time.Time) (*domain.Proposal, error) {
+	rows, err := s.query(ctx, `
 		SELECT `+proposalColumns+` FROM proposals
 		WHERE cluster_id = ? AND namespace = ? AND resource_name = ? AND action = ?
 		  AND effect = 'auto-git' AND status IN ('approved', 'synced')
@@ -1832,14 +1919,16 @@ func (s *Store) FindRecentAutoGitProposal(ctx context.Context, clusterID, namesp
 func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal, error) {
 	var p domain.Proposal
 	var isCanaryInt int
-	var sev, effect, approvalsJSON, status, createdAt, updatedAt string
+	var sev, effect, approvalsJSON, status, mergedAt, soakUntil, verifiedAt, rolledBackAt, createdAt, updatedAt string
 	err := scanner.Scan(
 		&p.ID, &p.TenantID, &p.ClusterID, &p.CoordinationID, &isCanaryInt, &p.IncidentID, &p.SignalID, &p.RuleID, &p.Action, &p.Title, &p.Rationale,
 		&p.Namespace, &p.ResourceKind, &p.ResourceName, &sev, &p.ReplicaDelta, &p.Confidence, &p.RCASummary,
 		&p.FilePath, &p.ProposedManifest, &p.UnifiedDiff,
 		&p.PolicyID, &p.PolicyName, &effect, &p.DecisionReason, &p.RequiredReviewers, &approvalsJSON,
 		&status, &p.GitBranch, &p.GitCommitSHA, &p.PRNumber, &p.PRURL, &p.ApprovedBy, &p.ArgoSyncResult,
-		&p.MonitoringURL, &p.ArgoUIURL, &p.ActorID, &createdAt, &updatedAt,
+		&p.MonitoringURL, &p.ArgoUIURL, &p.ActorID,
+		&mergedAt, &soakUntil, &verifiedAt, &p.VerifiedBy, &rolledBackAt, &p.RollbackCommitSHA, &p.RollbackPRURL, &p.RollbackReason,
+		&createdAt, &updatedAt,
 	)
 	if err != nil {
 		return p, err
@@ -1850,6 +1939,10 @@ func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal
 	p.Effect = domain.PolicyEffect(effect)
 	_ = json.Unmarshal([]byte(approvalsJSON), &p.Approvals)
 	p.Status = domain.ProposalStatus(status)
+	p.MergedAt = parseOptTime(mergedAt)
+	p.SoakUntil = parseOptTime(soakUntil)
+	p.VerifiedAt = parseOptTime(verifiedAt)
+	p.RolledBackAt = parseOptTime(rolledBackAt)
 	p.CreatedAt = parseTime(createdAt)
 	p.UpdatedAt = parseTime(updatedAt)
 	return p, nil
@@ -1861,11 +1954,134 @@ const proposalColumns = `
 	file_path, proposed_manifest, unified_diff,
 	policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 	status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
-	monitoring_url, argo_ui_url, actor_id, created_at, updated_at
+	monitoring_url, argo_ui_url, actor_id,
+	merged_at, soak_until, verified_at, verified_by, rolled_back_at, rollback_commit_sha, rollback_pr_url, rollback_reason,
+	created_at, updated_at
 `
 
-func (s *Store) GetProposal(ctx context.Context, id string) (*domain.Proposal, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, id)
+func fmtOptTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return fmtTime(*t)
+}
+
+func parseOptTime(s string) *time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	t := parseTime(s)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// FindActiveSoakingProposals returns recently merged auto-git proposals for the same workload
+// whose soak window has not expired and which have neither been verified nor rolled back.
+func (s *sqlCore) FindActiveSoakingProposals(ctx context.Context, clusterID, namespace, resourceName string, now time.Time) ([]domain.Proposal, error) {
+	rows, err := s.query(ctx, `
+		SELECT `+proposalColumns+` FROM proposals
+		WHERE cluster_id = ? AND namespace = ? AND resource_name = ?
+		  AND effect = 'auto-git'
+		  AND status IN ('approved', 'synced')
+		  AND soak_until != ''
+		  AND verified_at = ''
+		  AND rolled_back_at = ''
+		ORDER BY merged_at DESC, updated_at DESC LIMIT 10
+	`, clusterID, namespace, resourceName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Proposal
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return nil, err
+		}
+		if p.SoakUntil != nil && now.Before(*p.SoakUntil) {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ClaimProposalRollback atomically claims a merged proposal for rollback, returning the prior status
+// so callers can roll back the claim if git revert fails.
+func (s *sqlCore) ClaimProposalRollback(ctx context.Context, proposalID, reason string) (domain.ProposalStatus, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curStatus string
+	if err := s.txQueryRow(ctx, tx, `SELECT status FROM proposals WHERE id = ?`, proposalID).Scan(&curStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	st := domain.ProposalStatus(curStatus)
+	if st != domain.ProposalStatusApproved && st != domain.ProposalStatusSynced {
+		return st, ErrProposalAlreadyRolledBack
+	}
+	now := time.Now().UTC()
+	res, err := s.txExec(ctx, tx, `
+		UPDATE proposals
+		SET status = 'rolled_back', rolled_back_at = ?, rollback_reason = ?, updated_at = ?
+		WHERE id = ? AND status IN ('approved', 'synced')
+	`, fmtTime(now), reason, fmtTime(now), proposalID)
+	if err != nil {
+		return st, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return st, ErrProposalAlreadyRolledBack
+	}
+	if err := tx.Commit(); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+// RevertProposalRollbackClaim restores a proposal's prior status if a git revert fails after claiming.
+func (s *sqlCore) RevertProposalRollbackClaim(ctx context.Context, proposalID string, prevStatus domain.ProposalStatus) error {
+	_, err := s.exec(ctx, `
+		UPDATE proposals
+		SET status = ?, rolled_back_at = '', rollback_reason = '', updated_at = ?
+		WHERE id = ? AND status = 'rolled_back' AND rollback_commit_sha = ''
+	`, string(prevStatus), fmtTime(time.Now().UTC()), proposalID)
+	return err
+}
+
+// MarkProposalVerified stamps verified_at and verified_by on a merged proposal.
+func (s *sqlCore) MarkProposalVerified(ctx context.Context, proposalID, verifiedBy string, verifiedAt time.Time) (*domain.Proposal, error) {
+	if verifiedAt.IsZero() {
+		verifiedAt = time.Now().UTC()
+	}
+	res, err := s.exec(ctx, `
+		UPDATE proposals
+		SET verified_at = ?, verified_by = ?, updated_at = ?
+		WHERE id = ? AND status IN ('approved', 'synced')
+	`, fmtTime(verifiedAt), verifiedBy, fmtTime(time.Now().UTC()), proposalID)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if _, gerr := s.GetProposal(ctx, proposalID); gerr != nil {
+			return nil, gerr
+		}
+		return nil, ErrInvalidProposalState
+	}
+	return s.GetProposal(ctx, proposalID)
+}
+
+func (s *sqlCore) GetProposal(ctx context.Context, id string) (*domain.Proposal, error) {
+	row := s.queryRow(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, id)
 	p, err := scanProposal(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1876,11 +2092,11 @@ func (s *Store) GetProposal(ctx context.Context, id string) (*domain.Proposal, e
 	return &p, nil
 }
 
-func (s *Store) ListProposals(ctx context.Context, clusterID, status string) ([]domain.Proposal, error) {
+func (s *sqlCore) ListProposals(ctx context.Context, clusterID, status string) ([]domain.Proposal, error) {
 	return s.ListProposalsByTenant(ctx, "", clusterID, status)
 }
 
-func (s *Store) ListProposalsByTenant(ctx context.Context, tenantID, clusterID, status string) ([]domain.Proposal, error) {
+func (s *sqlCore) ListProposalsByTenant(ctx context.Context, tenantID, clusterID, status string) ([]domain.Proposal, error) {
 	query := `SELECT ` + proposalColumns + ` FROM proposals WHERE 1=1`
 	var args []any
 	if strings.TrimSpace(tenantID) != "" {
@@ -1896,7 +2112,7 @@ func (s *Store) ListProposalsByTenant(ctx context.Context, tenantID, clusterID, 
 		args = append(args, status)
 	}
 	query += ` ORDER BY created_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1912,12 +2128,12 @@ func (s *Store) ListProposalsByTenant(ctx context.Context, tenantID, clusterID, 
 	return out, rows.Err()
 }
 
-func (s *Store) ListProposalsByCoordinationID(ctx context.Context, coordinationID string) ([]domain.Proposal, error) {
+func (s *sqlCore) ListProposalsByCoordinationID(ctx context.Context, coordinationID string) ([]domain.Proposal, error) {
 	cid := strings.TrimSpace(coordinationID)
 	if cid == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE coordination_id = ? ORDER BY is_canary DESC, created_at ASC`, cid)
+	rows, err := s.query(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE coordination_id = ? ORDER BY is_canary DESC, created_at ASC`, cid)
 	if err != nil {
 		return nil, err
 	}
@@ -1933,7 +2149,7 @@ func (s *Store) ListProposalsByCoordinationID(ctx context.Context, coordinationI
 	return out, rows.Err()
 }
 
-func (s *Store) AppendAuditEvent(ctx context.Context, ev *domain.AuditEvent) error {
+func (s *sqlCore) AppendAuditEvent(ctx context.Context, ev *domain.AuditEvent) error {
 	if ev.ID == "" {
 		ev.ID = NewID("aud")
 	}
@@ -1941,18 +2157,25 @@ func (s *Store) AppendAuditEvent(ctx context.Context, ev *domain.AuditEvent) err
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if s.isPostgres {
+		return s.queryRow(ctx, `
+			INSERT INTO audit_events (id, tenant_id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			RETURNING seq
+		`, ev.ID, ev.TenantID, fmtTime(ev.Timestamp), ev.ActorID, ev.ActorType, ev.EventType, ev.ClusterID, ev.ProposalID, ev.PolicyID, string(ev.Effect), ev.Evidence, ev.GitRef, ev.PRURL, ev.ArgoSyncResult).Scan(&ev.Seq)
+	}
+	_, err := s.exec(ctx, `
 		INSERT INTO audit_events (id, tenant_id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, ev.ID, ev.TenantID, fmtTime(ev.Timestamp), ev.ActorID, ev.ActorType, ev.EventType, ev.ClusterID, ev.ProposalID, ev.PolicyID, string(ev.Effect), ev.Evidence, ev.GitRef, ev.PRURL, ev.ArgoSyncResult)
 	return err
 }
 
-func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
+func (s *sqlCore) ListAuditEvents(ctx context.Context, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
 	return s.ListAuditEventsByTenant(ctx, "", clusterID, proposalID, limit, beforeSeq)
 }
 
-func (s *Store) ListAuditEventsByTenant(ctx context.Context, tenantID, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
+func (s *sqlCore) ListAuditEventsByTenant(ctx context.Context, tenantID, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
 	if limit <= 0 {
 		limit = 500
 	}
@@ -1982,7 +2205,7 @@ func (s *Store) ListAuditEventsByTenant(ctx context.Context, tenantID, clusterID
 	}
 	query += ` ORDER BY seq DESC LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2002,7 +2225,7 @@ func (s *Store) ListAuditEventsByTenant(ctx context.Context, tenantID, clusterID
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertSidecarBinding(ctx context.Context, sb *domain.SidecarBinding) error {
+func (s *sqlCore) UpsertSidecarBinding(ctx context.Context, sb *domain.SidecarBinding) error {
 	if sb.ID == "" {
 		sb.ID = NewID("sdc")
 	}
@@ -2015,7 +2238,7 @@ func (s *Store) UpsertSidecarBinding(ctx context.Context, sb *domain.SidecarBind
 	if sb.Enabled {
 		enabledInt = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO sidecar_bindings (id, cluster_id, namespace, workload_kind, workload_name, enabled, metrics_port, log_tail_lines, service_account, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cluster_id, namespace, workload_kind, workload_name) DO UPDATE SET
@@ -2028,7 +2251,7 @@ func (s *Store) UpsertSidecarBinding(ctx context.Context, sb *domain.SidecarBind
 	if err != nil {
 		return err
 	}
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, namespace, workload_kind, workload_name, enabled, metrics_port, log_tail_lines, service_account, created_at, updated_at
 		FROM sidecar_bindings WHERE cluster_id = ? AND namespace = ? AND workload_kind = ? AND workload_name = ?
 	`, sb.ClusterID, sb.Namespace, sb.WorkloadKind, sb.WorkloadName)
@@ -2053,8 +2276,8 @@ func scanSidecarBinding(scanner interface{ Scan(dest ...any) error }) (domain.Si
 	return sb, nil
 }
 
-func (s *Store) GetSidecarBinding(ctx context.Context, id string) (*domain.SidecarBinding, error) {
-	row := s.db.QueryRowContext(ctx, `
+func (s *sqlCore) GetSidecarBinding(ctx context.Context, id string) (*domain.SidecarBinding, error) {
+	row := s.queryRow(ctx, `
 		SELECT id, cluster_id, namespace, workload_kind, workload_name, enabled, metrics_port, log_tail_lines, service_account, created_at, updated_at
 		FROM sidecar_bindings WHERE id = ?
 	`, id)
@@ -2068,11 +2291,11 @@ func (s *Store) GetSidecarBinding(ctx context.Context, id string) (*domain.Sidec
 	return &sb, nil
 }
 
-func (s *Store) ListSidecarBindings(ctx context.Context, clusterID string) ([]domain.SidecarBinding, error) {
+func (s *sqlCore) ListSidecarBindings(ctx context.Context, clusterID string) ([]domain.SidecarBinding, error) {
 	return s.ListSidecarBindingsByTenant(ctx, "", clusterID)
 }
 
-func (s *Store) ListSidecarBindingsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.SidecarBinding, error) {
+func (s *sqlCore) ListSidecarBindingsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.SidecarBinding, error) {
 	query := `
 		SELECT sb.id, sb.cluster_id, sb.namespace, sb.workload_kind, sb.workload_name, sb.enabled, sb.metrics_port, sb.log_tail_lines, sb.service_account, sb.created_at, sb.updated_at
 		FROM sidecar_bindings sb
@@ -2092,7 +2315,7 @@ func (s *Store) ListSidecarBindingsByTenant(ctx context.Context, tenantID, clust
 		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	query += ` ORDER BY sb.updated_at DESC`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2108,9 +2331,9 @@ func (s *Store) ListSidecarBindingsByTenant(ctx context.Context, tenantID, clust
 	return out, rows.Err()
 }
 
-func (s *Store) DisableSidecarBinding(ctx context.Context, id string) (*domain.SidecarBinding, error) {
+func (s *sqlCore) DisableSidecarBinding(ctx context.Context, id string) (*domain.SidecarBinding, error) {
 	now := fmtTime(time.Now().UTC())
-	res, err := s.db.ExecContext(ctx, `UPDATE sidecar_bindings SET enabled = 0, updated_at = ? WHERE id = ?`, now, id)
+	res, err := s.exec(ctx, `UPDATE sidecar_bindings SET enabled = 0, updated_at = ? WHERE id = ?`, now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -2121,23 +2344,23 @@ func (s *Store) DisableSidecarBinding(ctx context.Context, id string) (*domain.S
 	return s.GetSidecarBinding(ctx, id)
 }
 
-func (s *Store) ComputeOverview(ctx context.Context, mode domain.HubMode, version string) (*domain.HubOverview, error) {
+func (s *sqlCore) ComputeOverview(ctx context.Context, mode domain.HubMode, version string) (*domain.HubOverview, error) {
 	return s.ComputeOverviewForTenant(ctx, mode, version, "")
 }
 
-func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMode, version, tenantID string) (*domain.HubOverview, error) {
+func (s *sqlCore) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMode, version, tenantID string) (*domain.HubOverview, error) {
 	ov := &domain.HubOverview{
 		HubMode: mode,
 		Version: version,
 	}
 	if strings.TrimSpace(tenantID) == "" {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenants`).Scan(&ov.TotalTenants); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM tenants`).Scan(&ov.TotalTenants); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&ov.TotalClusters); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&ov.TotalClusters); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE onboarding_path = 'rancher'`).Scan(&ov.RancherClusters); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM clusters WHERE onboarding_path = 'rancher'`).Scan(&ov.RancherClusters); err != nil {
 			return nil, err
 		}
 		agents, err := s.ListAgentStatuses(ctx)
@@ -2149,28 +2372,28 @@ func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMod
 				ov.HealthyAgents++
 			}
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings WHERE sync_status = 'Synced'`).Scan(&ov.SyncedClusters); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM argo_bindings WHERE sync_status = 'Synced'`).Scan(&ov.SyncedClusters); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE status != 'resolved'`).Scan(&ov.OpenIncidents); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM incidents WHERE status != 'resolved'`).Scan(&ov.OpenIncidents); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status IN ('proposed', 'merging')`).Scan(&ov.PendingProposals); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE status IN ('proposed', 'merging')`).Scan(&ov.PendingProposals); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'denied'`).Scan(&ov.DeniedProposals); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'denied'`).Scan(&ov.DeniedProposals); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'synced' OR status = 'approved'`).Scan(&ov.SyncedProposals); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'synced' OR status = 'approved'`).Scan(&ov.SyncedProposals); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies`).Scan(&ov.ActivePolicies); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM policies`).Scan(&ov.ActivePolicies); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sidecar_bindings WHERE enabled = 1`).Scan(&ov.EnabledSidecars); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM sidecar_bindings WHERE enabled = 1`).Scan(&ov.EnabledSidecars); err != nil {
 			return nil, err
 		}
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events`).Scan(&ov.TotalAuditEvents); err != nil {
+		if err := s.queryRow(ctx, `SELECT COUNT(*) FROM audit_events`).Scan(&ov.TotalAuditEvents); err != nil {
 			return nil, err
 		}
 		return ov, nil
@@ -2178,10 +2401,10 @@ func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMod
 
 	tid := normTenant(tenantID)
 	ov.TotalTenants = 1
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, tid).Scan(&ov.TotalClusters); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, tid).Scan(&ov.TotalClusters); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ? AND onboarding_path = 'rancher'`, tid).Scan(&ov.RancherClusters); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ? AND onboarding_path = 'rancher'`, tid).Scan(&ov.RancherClusters); err != nil {
 		return nil, err
 	}
 	agents, err := s.ListAgentStatusesByTenant(ctx, tid)
@@ -2193,29 +2416,243 @@ func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMod
 			ov.HealthyAgents++
 		}
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings ab JOIN clusters c ON c.id = ab.cluster_id WHERE c.tenant_id = ? AND ab.sync_status = 'Synced'`, tid).Scan(&ov.SyncedClusters); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM argo_bindings ab JOIN clusters c ON c.id = ab.cluster_id WHERE c.tenant_id = ? AND ab.sync_status = 'Synced'`, tid).Scan(&ov.SyncedClusters); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents i JOIN clusters c ON c.id = i.cluster_id WHERE c.tenant_id = ? AND i.status != 'resolved'`, tid).Scan(&ov.OpenIncidents); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM incidents i JOIN clusters c ON c.id = i.cluster_id WHERE c.tenant_id = ? AND i.status != 'resolved'`, tid).Scan(&ov.OpenIncidents); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status IN ('proposed', 'merging')`, tid).Scan(&ov.PendingProposals); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status IN ('proposed', 'merging')`, tid).Scan(&ov.PendingProposals); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status = 'denied'`, tid).Scan(&ov.DeniedProposals); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status = 'denied'`, tid).Scan(&ov.DeniedProposals); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND (status = 'synced' OR status = 'approved')`, tid).Scan(&ov.SyncedProposals); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND (status = 'synced' OR status = 'approved')`, tid).Scan(&ov.SyncedProposals); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies WHERE tenant_id = ? OR (scope = 'global' AND tenant_id = ?)`, tid, domain.DefaultTenantID).Scan(&ov.ActivePolicies); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM policies WHERE tenant_id = ? OR (scope = 'global' AND tenant_id = ?)`, tid, domain.DefaultTenantID).Scan(&ov.ActivePolicies); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sidecar_bindings sb JOIN clusters c ON c.id = sb.cluster_id WHERE c.tenant_id = ? AND sb.enabled = 1`, tid).Scan(&ov.EnabledSidecars); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM sidecar_bindings sb JOIN clusters c ON c.id = sb.cluster_id WHERE c.tenant_id = ? AND sb.enabled = 1`, tid).Scan(&ov.EnabledSidecars); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?`, tid).Scan(&ov.TotalAuditEvents); err != nil {
+	if err := s.queryRow(ctx, `SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?`, tid).Scan(&ov.TotalAuditEvents); err != nil {
 		return nil, err
 	}
 	return ov, nil
+}
+
+// =========================================================================
+// Custom Runbooks (Track 2 — declarative tenant-scoped remediation rules)
+// =========================================================================
+
+const runbookColumns = `
+	id, tenant_id, name, description, cluster_id, signal_types_json, namespace_pattern,
+	action, patch_strategy, patch_params_json, confidence, priority,
+	signature, signature_verified, enabled, created_by, created_at, updated_at
+`
+
+func scanRunbook(scanner interface{ Scan(dest ...any) error }) (domain.Runbook, error) {
+	var rb domain.Runbook
+	var sigTypesJSON, paramsJSON, createdAt, updatedAt string
+	var sigVerified, enabled int
+	err := scanner.Scan(
+		&rb.ID, &rb.TenantID, &rb.Name, &rb.Description, &rb.ClusterID, &sigTypesJSON, &rb.NamespacePattern,
+		&rb.Action, &rb.PatchStrategy, &paramsJSON, &rb.Confidence, &rb.Priority,
+		&rb.Signature, &sigVerified, &enabled, &rb.CreatedBy, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return rb, err
+	}
+	rb.TenantID = normTenant(rb.TenantID)
+	_ = json.Unmarshal([]byte(sigTypesJSON), &rb.SignalTypes)
+	_ = json.Unmarshal([]byte(paramsJSON), &rb.PatchParams)
+	if rb.PatchParams == nil {
+		rb.PatchParams = map[string]string{}
+	}
+	rb.SignatureVerified = sigVerified != 0
+	rb.Enabled = enabled != 0
+	rb.CreatedAt = parseTime(createdAt)
+	rb.UpdatedAt = parseTime(updatedAt)
+	return rb, nil
+}
+
+func (s *sqlCore) UpsertRunbook(ctx context.Context, rb *domain.Runbook) error {
+	return s.UpsertRunbookChecked(ctx, rb, normTenant(rb.TenantID), true)
+}
+
+func (s *sqlCore) UpsertRunbookChecked(ctx context.Context, rb *domain.Runbook, callerTenantID string, isPlatformAdmin bool) error {
+	if rb == nil {
+		return fmt.Errorf("runbook is required")
+	}
+	rb.TenantID = normTenant(rb.TenantID)
+	if !isPlatformAdmin && normTenant(callerTenantID) != rb.TenantID {
+		return ErrRunbookOwnershipConflict
+	}
+	if err := rb.Validate(); err != nil {
+		return err
+	}
+	if rb.ID == "" {
+		rb.ID = NewID("rb")
+	}
+	now := time.Now().UTC()
+	if rb.CreatedAt.IsZero() {
+		rb.CreatedAt = now
+	}
+	rb.UpdatedAt = now
+	if rb.Priority == 0 {
+		rb.Priority = 100
+	}
+	if rb.Confidence <= 0 {
+		rb.Confidence = 0.90
+	}
+	if rb.PatchParams == nil {
+		rb.PatchParams = map[string]string{}
+	}
+	sigTypesJSON, err := json.Marshal(rb.SignalTypes)
+	if err != nil {
+		return err
+	}
+	paramsJSON, err := json.Marshal(rb.PatchParams)
+	if err != nil {
+		return err
+	}
+	sigVerifiedInt := 0
+	if rb.SignatureVerified {
+		sigVerifiedInt = 1
+	}
+	enabledInt := 0
+	if rb.Enabled {
+		enabledInt = 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID, existingTenant string
+	err = s.txQueryRow(ctx, tx, `SELECT id, tenant_id FROM runbooks WHERE name = ?`, rb.Name).Scan(&existingID, &existingTenant)
+	if err == nil {
+		if !isPlatformAdmin && normTenant(existingTenant) != normTenant(callerTenantID) {
+			return ErrRunbookOwnershipConflict
+		}
+		rb.ID = existingID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	_, err = s.txExec(ctx, tx, `
+		INSERT INTO runbooks (
+			id, tenant_id, name, description, cluster_id, signal_types_json, namespace_pattern,
+			action, patch_strategy, patch_params_json, confidence, priority,
+			signature, signature_verified, enabled, created_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			tenant_id = excluded.tenant_id,
+			description = excluded.description,
+			cluster_id = excluded.cluster_id,
+			signal_types_json = excluded.signal_types_json,
+			namespace_pattern = excluded.namespace_pattern,
+			action = excluded.action,
+			patch_strategy = excluded.patch_strategy,
+			patch_params_json = excluded.patch_params_json,
+			confidence = excluded.confidence,
+			priority = excluded.priority,
+			signature = excluded.signature,
+			signature_verified = excluded.signature_verified,
+			enabled = excluded.enabled,
+			updated_at = excluded.updated_at
+	`, rb.ID, rb.TenantID, rb.Name, rb.Description, rb.ClusterID, string(sigTypesJSON), rb.NamespacePattern,
+		rb.Action, rb.PatchStrategy, string(paramsJSON), rb.Confidence, rb.Priority,
+		rb.Signature, sigVerifiedInt, enabledInt, rb.CreatedBy, fmtTime(rb.CreatedAt), fmtTime(rb.UpdatedAt))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *sqlCore) GetRunbook(ctx context.Context, idOrName string) (*domain.Runbook, error) {
+	row := s.queryRow(ctx, `SELECT `+runbookColumns+` FROM runbooks WHERE id = ? OR name = ?`, idOrName, idOrName)
+	rb, err := scanRunbook(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &rb, nil
+}
+
+func (s *sqlCore) ListRunbooks(ctx context.Context, tenantID, clusterID string) ([]domain.Runbook, error) {
+	query := `SELECT ` + runbookColumns + ` FROM runbooks WHERE 1=1`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	if strings.TrimSpace(clusterID) != "" {
+		query += ` AND (cluster_id = '' OR cluster_id = ?)`
+		args = append(args, clusterID)
+	}
+	query += ` ORDER BY priority DESC, created_at ASC`
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Runbook
+	for rows.Next() {
+		rb, err := scanRunbook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rb)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlCore) ListEnabledRunbooksForTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Runbook, error) {
+	query := `SELECT ` + runbookColumns + ` FROM runbooks WHERE enabled = 1 AND tenant_id = ?`
+	args := []any{normTenant(tenantID)}
+	if strings.TrimSpace(clusterID) != "" {
+		query += ` AND (cluster_id = '' OR cluster_id = ?)`
+		args = append(args, clusterID)
+	}
+	query += ` ORDER BY priority DESC, created_at ASC`
+	rows, err := s.query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Runbook
+	for rows.Next() {
+		rb, err := scanRunbook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rb)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlCore) DeleteRunbook(ctx context.Context, idOrName, callerTenantID string, isPlatformAdmin bool) error {
+	rb, err := s.GetRunbook(ctx, idOrName)
+	if err != nil {
+		return err
+	}
+	if !isPlatformAdmin && normTenant(rb.TenantID) != normTenant(callerTenantID) {
+		return ErrRunbookOwnershipConflict
+	}
+	res, err := s.exec(ctx, `DELETE FROM runbooks WHERE id = ?`, rb.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,17 +20,20 @@ import (
 	"github.com/bugosvi/Opencube/internal/gitbridge"
 	"github.com/bugosvi/Opencube/internal/guardrails"
 	"github.com/bugosvi/Opencube/internal/llm"
+	"github.com/bugosvi/Opencube/internal/notify"
 	"github.com/bugosvi/Opencube/internal/providers"
 	"github.com/bugosvi/Opencube/internal/rancher"
 	"github.com/bugosvi/Opencube/internal/rules"
 	"github.com/bugosvi/Opencube/internal/sidecar"
 	"github.com/bugosvi/Opencube/internal/signals"
 	"github.com/bugosvi/Opencube/internal/store"
+	"github.com/bugosvi/Opencube/internal/telemetry"
+	"github.com/bugosvi/Opencube/internal/tunnel"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	Version                     = "v0.3.0"
+	Version                     = "v0.4.0"
 	maxRequestBytes             = 1 << 20 // 1 MiB
 	deterministicRuleConfidence = 0.92
 	maxWebhookBatchSize         = 50
@@ -42,33 +46,46 @@ var (
 	rolesHumanRead  = rolesHumanAll
 	rolesHumanWrite = []auth.Role{auth.RoleAdmin, auth.RoleOperator}
 	rolesAdminOnly  = []auth.Role{auth.RoleAdmin}
+	rolesAgentOnly  = []auth.Role{auth.RoleAgent}
 	rolesHeartbeat  = []auth.Role{auth.RoleAgent, auth.RoleAdmin}
 	rolesSignal     = []auth.Role{auth.RoleAgent, auth.RoleOperator, auth.RoleAdmin}
 )
 
 type Config struct {
-	HubMode            domain.HubMode
-	PublicHubURL       string
-	AgentImage         string
-	CORSAllowedOrigins []string
-	Store              *store.Store
-	Auth               *auth.Authenticator
-	Guardrails         *guardrails.Engine
-	Rules              *rules.Engine
-	Investigator       *llm.Investigator
-	SidecarInjector    *sidecar.Injector
-	CAPIProvisioner    *capi.Provisioner
-	RancherAdapter     *rancher.Adapter
-	ProviderRegistry   *providers.Registry
-	GitBridge          *gitbridge.Bridge
-	ArgoAdapter        *argocd.Adapter
-	UIFS               fs.FS // optional embedded or disk SPA filesystem
+	HubMode              domain.HubMode
+	DBDriver             string
+	PublicHubURL         string
+	AgentImage           string
+	CORSAllowedOrigins   []string
+	Store                store.Store
+	Auth                 *auth.Authenticator
+	Guardrails           *guardrails.Engine
+	Rules                *rules.Engine
+	Investigator         *llm.Investigator
+	SidecarInjector      *sidecar.Injector
+	CAPIProvisioner      *capi.Provisioner
+	RancherAdapter       *rancher.Adapter
+	ProviderRegistry     *providers.Registry
+	GitBridge            *gitbridge.Bridge
+	ArgoAdapter          *argocd.Adapter
+	TunnelBroker         *tunnel.Broker
+	EventBroker          *EventBroker
+	Notifier             *notify.Dispatcher
+	Metrics              *telemetry.Registry
+	MetricsBearerToken   string
+	SoakDuration         time.Duration
+	RunbookSigningSecret []byte
+	UIFS                 fs.FS // optional embedded or disk SPA filesystem
 }
 
 type Server struct {
 	cfg            Config
 	mux            *http.ServeMux
 	allowedOrigins map[string]struct{}
+	tunnel         *tunnel.Broker
+	events         *EventBroker
+	metrics        *telemetry.Registry
+	runbookSecret  []byte
 }
 
 func NewServer(cfg Config) *Server {
@@ -136,23 +153,71 @@ func NewServer(cfg Config) *Server {
 			allowed[o] = struct{}{}
 		}
 	}
+	evBroker := cfg.EventBroker
+	if evBroker == nil {
+		evBroker = NewEventBroker()
+	}
+	metricsReg := cfg.Metrics
+	if metricsReg == nil {
+		metricsReg = telemetry.NewRegistry()
+	}
+	metricsReg.SetBuildInfo(Version, string(cfg.HubMode), firstNonEmpty(cfg.DBDriver, "sqlite"))
 	s := &Server{
 		cfg:            cfg,
 		mux:            http.NewServeMux(),
 		allowedOrigins: allowed,
+		events:         evBroker,
+		metrics:        metricsReg,
+	}
+	if cfg.TunnelBroker != nil {
+		s.tunnel = cfg.TunnelBroker
+	} else {
+		s.tunnel = tunnel.NewBroker(tunnel.BrokerOptions{
+			OnSessionChange: func(clusterID string, connected bool) {
+				tenantID := domain.DefaultTenantID
+				if s.cfg.Store != nil {
+					lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					if cls, err := s.cfg.Store.GetCluster(lookupCtx, clusterID); err == nil && cls != nil && strings.TrimSpace(cls.TenantID) != "" {
+						tenantID = cls.TenantID
+					}
+					cancel()
+				}
+				evType := "tunnel.disconnected"
+				if connected {
+					evType = "tunnel.connected"
+				}
+				s.publishEvent(evType, tenantID, clusterID, map[string]any{
+					"cluster_id": clusterID,
+					"connected":  connected,
+				})
+			},
+		})
+	}
+	s.metrics.SetTunnelCountFunc(s.tunnel.ConnectedClusterCount)
+	if len(cfg.RunbookSigningSecret) > 0 {
+		s.runbookSecret = append([]byte(nil), cfg.RunbookSigningSecret...)
+	} else {
+		buf := make([]byte, 32)
+		_, _ = rand.Read(buf)
+		s.runbookSecret = buf
 	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.withSecurityAndCORS(s.mux)
+	return s.withSecurityAndCORS(s.metrics.HTTPMiddleware(s.mux))
 }
 
 func (s *Server) registerRoutes() {
-	// Public endpoints
+	// Public & observability endpoints
+	s.mux.HandleFunc("GET /metrics", s.metrics.Handler(s.cfg.MetricsBearerToken))
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/config", s.handleOIDCConfig)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/login", s.handleOIDCLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/oidc/callback", s.handleOIDCCallback)
+	s.mux.HandleFunc("POST /api/v1/auth/oidc/exchange", s.handleOIDCExchange)
 
 	// Identity introspection (allowed for all authenticated principals, including scoped agents)
 	s.mux.Handle("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
@@ -160,6 +225,8 @@ func (s *Server) registerRoutes() {
 	// Human Control Plane Read & Write API (/api/v1) — RoleAgent is explicitly rejected on all human endpoints
 	s.mux.Handle("GET /api/v1/overview", s.requireRole(rolesHumanAll, s.handleOverview))
 	s.mux.Handle("GET /api/v1/providers", s.requireRole(rolesHumanAll, s.handleGetProviders))
+	s.mux.Handle("GET /api/v1/notifications/config", s.requireRole(rolesHumanRead, s.handleGetNotificationConfig))
+	s.mux.Handle("POST /api/v1/notifications/test", s.requireRole(rolesAdminOnly, s.handleTestNotification))
 
 	s.mux.Handle("GET /api/v1/tenants", s.requireRole(rolesHumanAll, s.handleListTenants))
 	s.mux.Handle("POST /api/v1/tenants", s.requireRole(rolesAdminOnly, s.handleCreateTenant))
@@ -179,6 +246,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/clusters/{id}/kubeconfig", s.requireRole(rolesHumanRead, s.handleExportClusterKubeconfig))
 
 	// Cluster Explorer endpoints (human read + guarded pod exec)
+	s.mux.Handle("GET /api/v1/clusters/{id}/tunnel/status", s.requireRole(rolesHumanRead, s.handleClusterTunnelStatus))
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/summary", s.requireRole(rolesHumanRead, s.handleExplorerSummary))
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/nodes", s.requireRole(rolesHumanRead, s.handleExplorerNodes))
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/namespaces", s.requireRole(rolesHumanRead, s.handleExplorerNamespaces))
@@ -188,15 +256,28 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/crds", s.requireRole(rolesHumanRead, s.handleExplorerCRDs))
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/crds/{crd_name}/instances", s.requireRole(rolesHumanRead, s.handleExplorerCRDInstances))
 	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/pods/{namespace}/{pod}/logs", s.requireRole(rolesHumanRead, s.handleExplorerPodLogs))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/pods/{namespace}/{pod}/logs/stream", s.rejectQueryToken(s.requireRole(rolesHumanRead, s.handleStreamPodLogs)))
 	s.mux.Handle("POST /api/v1/clusters/{id}/explorer/pods/{namespace}/{pod}/exec", s.requireRole(rolesHumanWrite, s.handleExplorerPodExec))
+
+	// Tenant-scoped control-plane SSE event stream (Authorization: Bearer header strictly required)
+	s.mux.Handle("GET /api/v1/stream/events", s.rejectQueryToken(s.requireRole(rolesHumanRead, s.handleStreamEvents)))
 
 	s.mux.Handle("GET /api/v1/policies", s.requireRole(rolesHumanAll, s.handleListPolicies))
 	s.mux.Handle("POST /api/v1/policies", s.requireRole(rolesHumanWrite, s.handleUpsertPolicy))
 	s.mux.Handle("GET /api/v1/policies/{id}", s.requireRole(rolesHumanAll, s.handleGetPolicy))
 	s.mux.Handle("DELETE /api/v1/policies/{id}", s.requireRole(rolesHumanWrite, s.handleDeletePolicy))
 
+	s.mux.Handle("GET /api/v1/runbooks", s.requireRole(rolesHumanAll, s.handleListRunbooks))
+	s.mux.Handle("POST /api/v1/runbooks", s.requireRole(rolesHumanWrite, s.handleUpsertRunbook))
+	s.mux.Handle("GET /api/v1/runbooks/{id}", s.requireRole(rolesHumanAll, s.handleGetRunbook))
+	s.mux.Handle("DELETE /api/v1/runbooks/{id}", s.requireRole(rolesAdminOnly, s.handleDeleteRunbook))
+
 	s.mux.Handle("GET /api/v1/agents", s.requireRole(rolesHumanAll, s.handleListAgents))
 	s.mux.Handle("POST /api/v1/agents/heartbeat", s.requireRole(rolesHeartbeat, s.handleAgentHeartbeat))
+	s.mux.Handle("GET /api/v1/agents/{id}/tunnel", s.requireRole(rolesAgentOnly, s.handleAgentTunnelStream))
+	s.mux.Handle("POST /api/v1/agents/{id}/tunnel/responses/{req_id}", s.requireRole(rolesAgentOnly, s.handleAgentTunnelResponse))
+	s.mux.Handle("GET /api/v1/agents/tunnel/stream", s.requireRole(rolesAgentOnly, s.handleAgentTunnelStream))
+	s.mux.Handle("POST /api/v1/agents/tunnel/respond", s.requireRole(rolesAgentOnly, s.handleAgentTunnelResponse))
 
 	s.mux.Handle("GET /api/v1/signals", s.requireRole(rolesHumanAll, s.handleListSignals))
 	s.mux.Handle("POST /api/v1/signals", s.requireRole(rolesSignal, s.handleIngestSignal))
@@ -214,6 +295,8 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/proposals/{id}", s.requireRole(rolesHumanAll, s.handleGetProposal))
 	s.mux.Handle("POST /api/v1/proposals/{id}/approve", s.requireRole(rolesHumanWrite, s.handleApproveProposal))
 	s.mux.Handle("POST /api/v1/proposals/{id}/reject", s.requireRole(rolesHumanWrite, s.handleRejectProposal))
+	s.mux.Handle("POST /api/v1/proposals/{id}/verify", s.requireRole(rolesHumanWrite, s.handleVerifyProposal))
+	s.mux.Handle("POST /api/v1/proposals/{id}/rollback", s.requireRole(rolesHumanWrite, s.handleRollbackProposal))
 
 	s.mux.Handle("GET /api/v1/sidecars", s.requireRole(rolesHumanAll, s.handleListSidecars))
 	s.mux.Handle("POST /api/v1/sidecars", s.requireRole(rolesHumanWrite, s.handleEnableSidecar))
@@ -286,7 +369,9 @@ func (s *Server) appendAudit(ctx context.Context, ev *domain.AuditEvent) {
 	}
 	if err := s.cfg.Store.AppendAuditEvent(ctx, ev); err != nil {
 		log.Printf("opencube-hub: failed to append audit event %q: %v", ev.EventType, err)
+		return
 	}
+	s.metrics.RecordAuditEvent(ev.EventType)
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -1333,45 +1418,110 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 	if err := s.cfg.Store.CreateSignal(ctx, sig); err != nil {
 		return nil, http.StatusInternalServerError, err.Error()
 	}
+	s.metrics.RecordSignalIngested(sig.Source, sig.Type, string(sig.Severity))
+	s.publishEvent("signal.ingested", cls.TenantID, cls.ID, map[string]any{
+		"signal_id":     sig.ID,
+		"type":          sig.Type,
+		"severity":      sig.Severity,
+		"namespace":     sig.Namespace,
+		"resource_name": sig.ResourceName,
+	})
 
 	inc, err := s.cfg.Store.CorrelateOrCreateIncident(ctx, sig)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err.Error()
+	}
+	s.publishEvent("incident.updated", cls.TenantID, cls.ID, map[string]any{
+		"incident_id":   inc.ID,
+		"signal_type":   inc.SignalType,
+		"severity":      inc.Severity,
+		"status":        inc.Status,
+		"namespace":     inc.Namespace,
+		"resource_name": inc.ResourceName,
+	})
+	if inc.SignalCount == 1 && (inc.Severity == domain.SeverityHigh || inc.Severity == domain.SeverityCritical) {
+		s.notifyChatOps(notify.Event{
+			EventType:   "incident.created",
+			Severity:    string(inc.Severity),
+			Title:       fmt.Sprintf("[%s] %s on %s/%s", strings.ToUpper(string(inc.Severity)), inc.SignalType, inc.Namespace, inc.ResourceName),
+			Summary:     inc.Summary,
+			TenantID:    cls.TenantID,
+			ClusterID:   cls.ID,
+			ClusterName: cls.Name,
+			Namespace:   inc.Namespace,
+			Resource:    fmt.Sprintf("%s/%s", inc.ResourceKind, inc.ResourceName),
+			IncidentID:  inc.ID,
+			LinkURL:     firstNonEmpty(inc.MonitoringURL, s.cfg.PublicHubURL),
+			LinkLabel:   "Inspect Incident",
+		})
+	}
+
+	// Post-merge soak regression check: if a high/critical signal recurs for a workload with an
+	// unverified auto-git proposal inside its active soak window, automatically git revert it
+	// instead of opening a cascading remediation PR.
+	if rolledBack, triggered := s.checkAndTriggerAutoRollback(ctx, cls, sig, inc); triggered {
+		return &SignalProcessResult{
+			Signal:   sig,
+			Incident: inc,
+			Proposal: rolledBack,
+		}, http.StatusCreated, ""
 	}
 
 	var manifestRoot string
 	if cls.GitBinding != nil {
 		manifestRoot = cls.GitBinding.ManifestRoot
 	}
-	plan, matchedRule := s.cfg.Rules.Evaluate(*sig, manifestRoot, func(relPath string) (string, bool) {
+	customRunbooks, _ := s.cfg.Store.ListEnabledRunbooksForTenant(ctx, cls.TenantID, cls.ID)
+	readManifestFn := func(relPath string) (string, bool) {
 		if s.cfg.GitBridge == nil {
 			return "", false
 		}
 		return s.cfg.GitBridge.ReadManifest(ctx, cls.GitBinding, relPath)
-	})
+	}
+	plan, matchedRule := s.cfg.Rules.EvaluateWithRunbooks(*sig, manifestRoot, readManifestFn, customRunbooks, s.runbookSigningKey())
 
 	confidence := deterministicRuleConfidence
-	signedRunbook := matchedRule
+	signedRunbook := false
+	if matchedRule && plan != nil {
+		signedRunbook = plan.SignedRunbook
+		if plan.Confidence > 0 {
+			confidence = plan.Confidence
+		}
+	}
 	var rcaSummary string
 
 	// Hybrid Intelligence: run RCA investigation automatically on unmatched signals or high/critical incidents.
 	// Cap synchronous ingest timeout so agent/CLI callers never stall on a slow upstream LLM.
 	if !matchedRule || inc.Severity == domain.SeverityHigh || inc.Severity == domain.SeverityCritical {
 		if s.cfg.Investigator != nil {
+			rcaStart := time.Now()
 			llmCtx, llmCancel := context.WithTimeout(ctx, signalIngestLLMTimeout)
 			rca, invErr := s.cfg.Investigator.Investigate(llmCtx, llm.InvestigationInput{
-				Cluster:  cls,
-				Incident: inc,
-				Signals:  []domain.Signal{*sig},
+				Cluster:      cls,
+				Incident:     inc,
+				Signals:      []domain.Signal{*sig},
+				ToolExecutor: s.newRCAToolExecutor(cls, inc),
 			})
 			llmCancel()
+			rcaDur := time.Since(rcaStart)
 			if invErr != nil {
+				s.metrics.RecordLLMRCA(llm.ProviderOpenAICompat, "tool-loop", "fallback", rcaDur)
 				log.Printf("opencube-hub: BYO LLM investigation failed during signal ingest for %s (%v); using deterministic RCA fallback", inc.ID, invErr)
 				rca = llm.AnalyzeDeterministic(llm.InvestigationInput{
 					Cluster:  cls,
 					Incident: inc,
 					Signals:  []domain.Signal{*sig},
 				})
+			} else if rca != nil {
+				rcaMode := "deterministic"
+				if rca.Provider == llm.ProviderOpenAICompat {
+					if len(rca.ToolTrace) > 0 {
+						rcaMode = "tool-loop"
+					} else {
+						rcaMode = "single-shot"
+					}
+				}
+				s.metrics.RecordLLMRCA(rca.Provider, rcaMode, "ok", rcaDur)
 			}
 			if rca != nil {
 				inc.RCA = rca
@@ -1391,12 +1541,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 						if mappedSigType := mapRecommendedActionToSignalType(rca.RecommendedAction); mappedSigType != "" {
 							synthSig := *sig
 							synthSig.Type = mappedSigType
-							if synthPlan, ok := s.cfg.Rules.Evaluate(synthSig, manifestRoot, func(relPath string) (string, bool) {
-								if s.cfg.GitBridge == nil {
-									return "", false
-								}
-								return s.cfg.GitBridge.ReadManifest(ctx, cls.GitBinding, relPath)
-							}); ok {
+							if synthPlan, ok := s.cfg.Rules.Evaluate(synthSig, manifestRoot, readManifestFn); ok {
 								plan = synthPlan
 								matchedRule = true
 								signedRunbook = false
@@ -1463,6 +1608,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			dec.Reason = fmt.Sprintf("auto-git cooldown active for %s/%s (%s): recent autonomous merge %s completed within %s; downgraded to 'propose' requiring %d human reviewer(s)", sig.Namespace, sig.ResourceName, plan.Action, recent.ID, autoGitCooldownWindow, reqRev)
 		}
 	}
+	s.metrics.RecordGuardrailDecision(string(dec.Effect))
 
 	var argoUI string
 	if cls.ArgoBinding != nil {
@@ -1502,6 +1648,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		if err := s.cfg.Store.CreateProposal(ctx, proposal); err != nil {
 			return nil, http.StatusInternalServerError, err.Error()
 		}
+		s.metrics.RecordProposalOutcome("denied")
 		s.appendAudit(ctx, &domain.AuditEvent{
 			TenantID:   proposal.TenantID,
 			ActorID:    sig.ActorID,
@@ -1512,6 +1659,12 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			PolicyID:   dec.PolicyID,
 			Effect:     domain.PolicyEffectDeny,
 			Evidence:   fmt.Sprintf("Blocked %s on %s/%s: %s", plan.Action, sig.Namespace, sig.ResourceName, dec.Reason),
+		})
+		s.publishEvent("proposal.updated", proposal.TenantID, cls.ID, map[string]any{
+			"proposal_id": proposal.ID,
+			"status":      proposal.Status,
+			"effect":      proposal.Effect,
+			"action":      proposal.Action,
 		})
 		return &SignalProcessResult{
 			Signal:   sig,
@@ -1601,6 +1754,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		proposal.Approvals = []string{approvedBy}
 		proposal.GitCommitSHA = mergeSHA
 		proposal.Status = domain.ProposalStatusApproved
+		s.stampProposalMergeSoak(proposal, time.Now().UTC())
 
 		argoSummary := "Auto-merged to Git; Argo CD sync pending"
 		if cls.ArgoBinding != nil && s.cfg.ArgoAdapter != nil {
@@ -1630,6 +1784,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		if cls.GitBinding != nil && cls.GitBinding.BaseBranch != "" {
 			baseBranch = cls.GitBinding.BaseBranch
 		}
+		s.metrics.RecordProposalOutcome("auto_merged")
 		s.appendAudit(ctx, &domain.AuditEvent{
 			TenantID:       proposal.TenantID,
 			ActorID:        approvedBy,
@@ -1643,6 +1798,28 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			GitRef:         fmt.Sprintf("%s@%s", baseBranch, shortSHA(mergeSHA)),
 			PRURL:          proposal.PRURL,
 			ArgoSyncResult: argoSummary,
+		})
+		s.publishEvent("proposal.updated", proposal.TenantID, cls.ID, map[string]any{
+			"proposal_id": proposal.ID,
+			"status":      proposal.Status,
+			"effect":      proposal.Effect,
+			"action":      proposal.Action,
+		})
+		s.notifyChatOps(notify.Event{
+			EventType:   "proposal.auto_git_applied",
+			Severity:    string(proposal.Severity),
+			Title:       fmt.Sprintf("Auto-Git Merged: %s", proposal.Title),
+			Summary:     fmt.Sprintf("GuardrailPolicy %q auto-merged %s on %s/%s (soak monitoring active)", dec.PolicyName, proposal.Action, proposal.Namespace, proposal.ResourceName),
+			TenantID:    proposal.TenantID,
+			ClusterID:   cls.ID,
+			ClusterName: cls.Name,
+			Namespace:   proposal.Namespace,
+			Resource:    fmt.Sprintf("%s/%s", proposal.ResourceKind, proposal.ResourceName),
+			ProposalID:  proposal.ID,
+			Action:      proposal.Action,
+			Effect:      string(domain.PolicyEffectAutoGit),
+			LinkURL:     firstNonEmpty(proposal.PRURL, s.cfg.PublicHubURL),
+			LinkLabel:   "Inspect Auto-Merged PR",
 		})
 
 		return &SignalProcessResult{
@@ -1678,6 +1855,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		proposal.Status = domain.ProposalStatusFailed
 		proposal.ArgoSyncResult = "Git Bridge PR error: " + err.Error()
 		_ = s.cfg.Store.UpdateProposal(ctx, proposal)
+		s.metrics.RecordProposalOutcome("failed")
 		s.appendAudit(ctx, &domain.AuditEvent{
 			TenantID:   proposal.TenantID,
 			ActorID:    sig.ActorID,
@@ -1701,6 +1879,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 	_ = s.cfg.Store.UpdateIncidentProposalAndStatus(ctx, inc.ID, proposal.ID, "proposed")
 	inc.ProposalID = proposal.ID
 	inc.Status = "proposed"
+	s.metrics.RecordProposalOutcome("opened")
 
 	s.appendAudit(ctx, &domain.AuditEvent{
 		TenantID:       proposal.TenantID,
@@ -1715,6 +1894,28 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		GitRef:         fmt.Sprintf("%s@%s", prRes.Branch, shortSHA(prRes.CommitSHA)),
 		PRURL:          prRes.PRURL,
 		ArgoSyncResult: proposal.ArgoSyncResult,
+	})
+	s.publishEvent("proposal.updated", proposal.TenantID, cls.ID, map[string]any{
+		"proposal_id": proposal.ID,
+		"status":      proposal.Status,
+		"effect":      proposal.Effect,
+		"action":      proposal.Action,
+	})
+	s.notifyChatOps(notify.Event{
+		EventType:   "proposal.pr_opened",
+		Severity:    string(proposal.Severity),
+		Title:       fmt.Sprintf("PR Opened (Review Required): %s", proposal.Title),
+		Summary:     fmt.Sprintf("GuardrailPolicy %q opened PR #%d for %s on %s/%s (%d reviewer(s) required)", dec.PolicyName, proposal.PRNumber, proposal.Action, proposal.Namespace, proposal.ResourceName, dec.RequiredReviewers),
+		TenantID:    proposal.TenantID,
+		ClusterID:   cls.ID,
+		ClusterName: cls.Name,
+		Namespace:   proposal.Namespace,
+		Resource:    fmt.Sprintf("%s/%s", proposal.ResourceKind, proposal.ResourceName),
+		ProposalID:  proposal.ID,
+		Action:      proposal.Action,
+		Effect:      string(domain.PolicyEffectPropose),
+		LinkURL:     firstNonEmpty(prRes.PRURL, s.cfg.PublicHubURL),
+		LinkLabel:   "Review GitOps PR",
 	})
 
 	return &SignalProcessResult{
@@ -2106,16 +2307,29 @@ func (s *Server) handleInvestigateIncident(w http.ResponseWriter, r *http.Reques
 	}
 	sigs, _ := s.cfg.Store.ListSignalsForWorkload(r.Context(), inc.ClusterID, inc.Namespace, inc.ResourceName, 20)
 
+	rcaStart := time.Now()
 	rca, err := s.cfg.Investigator.Investigate(r.Context(), llm.InvestigationInput{
-		Cluster:  cls,
-		Incident: inc,
-		Signals:  sigs,
+		Cluster:      cls,
+		Incident:     inc,
+		Signals:      sigs,
+		ToolExecutor: s.newRCAToolExecutor(cls, inc),
 	})
+	rcaDur := time.Since(rcaStart)
 	if err != nil {
+		s.metrics.RecordLLMRCA(llm.ProviderOpenAICompat, "tool-loop", "error", rcaDur)
 		log.Printf("opencube-hub: on-demand LLM investigation failed for incident %s: %v", inc.ID, err)
 		writeError(w, http.StatusBadGateway, "upstream LLM investigation failed")
 		return
 	}
+	rcaMode := "deterministic"
+	if rca.Provider == llm.ProviderOpenAICompat {
+		if len(rca.ToolTrace) > 0 {
+			rcaMode = "tool-loop"
+		} else {
+			rcaMode = "single-shot"
+		}
+	}
+	s.metrics.RecordLLMRCA(rca.Provider, rcaMode, "ok", rcaDur)
 	if err := s.cfg.Store.UpdateIncidentRCA(r.Context(), inc.ID, rca); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2688,6 +2902,7 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	prop.ApprovedBy = approversSummary
 	prop.GitCommitSHA = mergeSHA
 	prop.Status = domain.ProposalStatusApproved
+	s.stampProposalMergeSoak(prop, time.Now().UTC())
 
 	eventType := "proposal.approved"
 	argoSummary := "Merged to Git; Argo CD sync pending"
@@ -2716,6 +2931,7 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 		_ = s.cfg.Store.UpdateIncidentProposalAndStatus(r.Context(), prop.IncidentID, prop.ID, "resolved")
 	}
 
+	s.metrics.RecordProposalOutcome("merged")
 	evidence := fmt.Sprintf("Human operator(s) [%s] approved PR #%d (%s); merged to %s", approversSummary, prop.PRNumber, prop.Title, cls.GitBinding.BaseBranch)
 	if eventType == "proposal.approved_and_synced" {
 		evidence += " and verified Synced via Argo CD"
@@ -2733,6 +2949,12 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 		GitRef:         fmt.Sprintf("%s@%s", cls.GitBinding.BaseBranch, shortSHA(mergeSHA)),
 		PRURL:          prop.PRURL,
 		ArgoSyncResult: argoSummary,
+	})
+	s.publishEvent("proposal.updated", prop.TenantID, prop.ClusterID, map[string]any{
+		"proposal_id": prop.ID,
+		"status":      prop.Status,
+		"effect":      prop.Effect,
+		"action":      prop.Action,
 	})
 
 	writeJSON(w, http.StatusOK, prop)
@@ -2770,6 +2992,7 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 	if prop.IncidentID != "" {
 		_ = s.cfg.Store.UpdateIncidentProposalAndStatus(r.Context(), prop.IncidentID, "", "open")
 	}
+	s.metrics.RecordProposalOutcome("rejected")
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
 		TenantID:       prop.TenantID,
@@ -2783,6 +3006,12 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 		Evidence:       fmt.Sprintf("Human operator %s rejected PR #%d (%s)", princ.ActorID, prop.PRNumber, prop.Title),
 		PRURL:          prop.PRURL,
 		ArgoSyncResult: prop.ArgoSyncResult,
+	})
+	s.publishEvent("proposal.updated", prop.TenantID, prop.ClusterID, map[string]any{
+		"proposal_id": prop.ID,
+		"status":      prop.Status,
+		"effect":      prop.Effect,
+		"action":      prop.Action,
 	})
 	writeJSON(w, http.StatusOK, prop)
 }
@@ -2956,13 +3185,33 @@ func RenderLeastPrivilegeAgentManifest(cls *domain.Cluster, hubURL, scopedAgentT
 				"verbs":     []string{"get", "list", "watch"},
 			},
 			{
+				"apiGroups": []string{""},
+				"resources": []string{"pods/log"},
+				"verbs":     []string{"get"},
+			},
+			{
+				"apiGroups": []string{""},
+				"resources": []string{"pods/exec"},
+				"verbs":     []string{"create"},
+			},
+			{
 				"apiGroups": []string{"apps"},
 				"resources": []string{"deployments", "statefulsets", "daemonsets", "replicasets"},
 				"verbs":     []string{"get", "list", "watch"},
 			},
 			{
+				"apiGroups": []string{"apiextensions.k8s.io"},
+				"resources": []string{"customresourcedefinitions"},
+				"verbs":     []string{"get", "list", "watch"},
+			},
+			{
+				"apiGroups": []string{"argoproj.io", "cluster.x-k8s.io"},
+				"resources": []string{"applications", "appprojects", "clusters", "machines"},
+				"verbs":     []string{"get", "list", "watch"},
+			},
+			{
 				"apiGroups": []string{"opencube.io"},
-				"resources": []string{"guardrailpolicies", "sidecarinjects"},
+				"resources": []string{"guardrailpolicies", "sidecarinjects", "runbooks"},
 				"verbs":     []string{"get", "list", "watch"},
 			},
 			{
@@ -3102,6 +3351,7 @@ func (s *Server) withSecurityAndCORS(next http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Expose-Headers", "X-OpenCube-Data-Source")
 			}
 		}
 		if r.Method == http.MethodOptions {

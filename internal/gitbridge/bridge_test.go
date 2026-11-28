@@ -154,7 +154,7 @@ func TestLocalGitBridgeMergeConflictAbortsCleanly(t *testing.T) {
 		Title:            "Change 1",
 		Namespace:        "payments",
 		FilePath:         "workloads/payments/app.yaml",
-		ProposedManifest: "memory: 1024Mi\n",
+		ProposedManifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            limits:\n              memory: 1024Mi\n",
 		Effect:           domain.PolicyEffectPropose,
 	}
 	p2 := &domain.Proposal{
@@ -163,7 +163,7 @@ func TestLocalGitBridgeMergeConflictAbortsCleanly(t *testing.T) {
 		Title:            "Change 2",
 		Namespace:        "payments",
 		FilePath:         "workloads/payments/app.yaml",
-		ProposedManifest: "memory: 2048Mi\n",
+		ProposedManifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            limits:\n              memory: 2048Mi\n",
 		Effect:           domain.PolicyEffectPropose,
 	}
 
@@ -198,7 +198,7 @@ func TestLocalGitBridgeMergeConflictAbortsCleanly(t *testing.T) {
 		Title:            "Change 3",
 		Namespace:        "payments",
 		FilePath:         "workloads/payments/other.yaml",
-		ProposedManifest: "memory: 512Mi\n",
+		ProposedManifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: other\nspec:\n  replicas: 2\n",
 		Effect:           domain.PolicyEffectPropose,
 	}
 	if _, err := bridge.OpenProposalPR(ctx, binding, p3); err != nil {
@@ -270,7 +270,7 @@ func TestGitHubAndGitLabProvidersAndSCPURLs(t *testing.T) {
 		Title:            "Scale checkout replicas",
 		Namespace:        "payments",
 		FilePath:         "workloads/payments/checkout.yaml",
-		ProposedManifest: "kind: Deployment\n",
+		ProposedManifest: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\nspec:\n  replicas: 4\n",
 		Effect:           domain.PolicyEffectPropose,
 	}
 	res, err := bridge.OpenProposalPR(ctx, binding, p)

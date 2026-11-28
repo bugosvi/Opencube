@@ -37,7 +37,7 @@ import {
   apiFetch,
   safeHttpUrl,
 } from '../api';
-import { CapacityGauge, ResourceStatusBadge, UtilizationBar } from './Badge';
+import { CapacityGauge, DataSourceBadge, ResourceStatusBadge, UtilizationBar } from './Badge';
 import { PodDrawerTarget } from './PodDrawer';
 
 interface ExplorerProps {
@@ -381,6 +381,7 @@ export function ClusterExplorerViews({
             <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-lg font-semibold text-white">{cluster.name}</h1>
               <ResourceStatusBadge status={summary?.agent_health || cluster.status} />
+              <DataSourceBadge connected={summary?.tunnel_connected} dataSource={summary?.data_source} />
               <span className="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-[#162032] border border-[#1f2d42] text-sky-300">
                 {cluster.distribution} · {summary?.kubernetes_version || 'v1.31'}
               </span>

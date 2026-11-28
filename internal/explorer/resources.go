@@ -22,6 +22,7 @@ var ErrCRDNotFound = errors.New("custom resource definition not found")
 type ClusterData struct {
 	Cluster      *domain.Cluster
 	Policies     []domain.GuardrailPolicy
+	Runbooks     []domain.Runbook
 	Proposals    []domain.Proposal
 	Incidents    []domain.Incident
 	Signals      []domain.Signal
@@ -75,6 +76,8 @@ type ClusterSummary struct {
 	MemCapacityGiB    int     `json:"mem_capacity_gib"`
 	MemUsedGiB        float64 `json:"mem_used_gib"`
 	MemUsedPct        float64 `json:"mem_used_pct"`
+	TunnelConnected   bool    `json:"tunnel_connected"`
+	DataSource        string  `json:"data_source,omitempty"`
 }
 
 type NodeInfo struct {
@@ -258,6 +261,10 @@ func resolveDistroDefaults(cls *domain.Cluster) (k8sVer, osImage, runtime string
 	return k8sVer, osImage, runtime
 }
 
+func FormatAge(now, created time.Time) string {
+	return formatAge(now, created)
+}
+
 func formatAge(now, created time.Time) string {
 	if created.IsZero() || created.After(now) {
 		return "14d"
@@ -295,6 +302,10 @@ func deterministicShortHash(seed string, length int) string {
 		return h
 	}
 	return h[:length]
+}
+
+func MarshalYAMLString(doc any) string {
+	return marshalYAMLString(doc)
 }
 
 func marshalYAMLString(doc any) string {
@@ -600,6 +611,11 @@ func isSensitiveEnvValue(val string) bool {
 	return false
 }
 
+// IsSensitiveEnv reports whether an environment variable name or value looks like a credential or secret.
+func IsSensitiveEnv(name, val string) bool {
+	return isSensitiveEnvName(name) || isSensitiveEnvValue(val)
+}
+
 func stripLastAppliedAnnotation(obj map[string]any) {
 	if obj == nil {
 		return
@@ -608,6 +624,7 @@ func stripLastAppliedAnnotation(obj map[string]any) {
 	if !ok || meta == nil {
 		return
 	}
+	delete(meta, "managedFields")
 	anns, ok := meta["annotations"].(map[string]any)
 	if !ok || anns == nil {
 		return
@@ -616,6 +633,12 @@ func stripLastAppliedAnnotation(obj map[string]any) {
 	if len(anns) == 0 {
 		delete(meta, "annotations")
 	}
+}
+
+// RedactPodSpecContainers scrubs inline sensitive env values across containers, initContainers,
+// and ephemeralContainers while preserving valueFrom.secretKeyRef metadata references.
+func RedactPodSpecContainers(podSpec map[string]any) {
+	redactPodSpecContainers(podSpec)
 }
 
 func redactPodSpecContainers(podSpec map[string]any) {
@@ -653,12 +676,18 @@ func redactPodSpecContainers(podSpec map[string]any) {
 				if strings.TrimSpace(valStr) == "" {
 					continue
 				}
-				if isSensitiveEnvName(name) || isSensitiveEnvValue(valStr) {
+				if IsSensitiveEnv(name, valStr) {
 					em["value"] = "[REDACTED]"
 				}
 			}
 		}
 	}
+}
+
+// SanitizeWorkloadManifestDoc removes last-applied annotations / managedFields and redacts
+// sensitive inline container env values on both Pod specs and Workload pod templates.
+func SanitizeWorkloadManifestDoc(doc map[string]any) {
+	sanitizeWorkloadManifestDoc(doc)
 }
 
 func sanitizeWorkloadManifestDoc(doc map[string]any) {
@@ -1615,7 +1644,7 @@ func BuildEvents(d ClusterData) []ClusterEvent {
 	return events
 }
 
-// BuildCRDs returns the 8 Custom Resource Definitions registered in the cluster with live instance counts.
+// BuildCRDs returns the 9 Custom Resource Definitions registered in the cluster with live instance counts.
 func BuildCRDs(d ClusterData) []CRDInfo {
 	cls := d.Cluster
 	if cls == nil {
@@ -1640,6 +1669,16 @@ func BuildCRDs(d ClusterData) []CRDInfo {
 			ShortNames:    []string{"ocgp"},
 			InstanceCount: len(d.Policies),
 			Description:   "Declarative autonomy & blast-radius policies (deny, propose, single-cluster auto-git, and guarded cross-cluster rollouts).",
+		},
+		{
+			Name:          "runbooks.opencube.io",
+			Group:         "opencube.io",
+			Version:       "v1alpha1",
+			Kind:          "Runbook",
+			Scope:         "Namespaced",
+			ShortNames:    []string{"ocrb"},
+			InstanceCount: len(d.Runbooks),
+			Description:   "Declarative, HMAC-signable tenant-scoped remediation runbooks matching Kubernetes signals to deterministic GitOps patches.",
 		},
 		{
 			Name:          "clusterregistrations.opencube.io",
@@ -1771,6 +1810,53 @@ func BuildCRDInstances(d ClusterData, crdName string) (*CRDInstancesResponse, er
 				Status:       string(pol.Effect),
 				Summary:      fmt.Sprintf("scope=%s priority=%d effect=%s", pol.Scope, pol.Priority, pol.Effect),
 				CreatedAt:    pol.CreatedAt,
+				ManifestYAML: marshalYAMLString(doc),
+			})
+		}
+
+	case "runbooks.opencube.io":
+		for _, rb := range d.Runbooks {
+			ns := "opencube-system"
+			doc := map[string]any{
+				"apiVersion": "opencube.io/v1alpha1",
+				"kind":       "Runbook",
+				"metadata": map[string]any{
+					"name":      SanitizeDNSLabel(rb.Name),
+					"namespace": ns,
+					"labels": map[string]string{
+						"opencube.io/runbook-id": rb.ID,
+						"opencube.io/tenant-id":  firstNonEmptyStr(rb.TenantID, domain.DefaultTenantID),
+					},
+				},
+				"spec": map[string]any{
+					"tenant_id":         firstNonEmptyStr(rb.TenantID, domain.DefaultTenantID),
+					"description":       rb.Description,
+					"cluster_id":        rb.ClusterID,
+					"signal_types":      rb.SignalTypes,
+					"namespace_pattern": rb.NamespacePattern,
+					"action":            rb.Action,
+					"patch_strategy":    rb.PatchStrategy,
+					"patch_params":      rb.PatchParams,
+					"confidence":        rb.Confidence,
+					"priority":          rb.Priority,
+					"enabled":           rb.Enabled,
+				},
+				"status": map[string]any{
+					"signature_verified": rb.SignatureVerified,
+				},
+			}
+			st := "Enabled"
+			if !rb.Enabled {
+				st = "Disabled"
+			}
+			instances = append(instances, CRDInstance{
+				Name:         rb.Name,
+				Namespace:    ns,
+				APIVersion:   "opencube.io/v1alpha1",
+				Kind:         "Runbook",
+				Status:       st,
+				Summary:      fmt.Sprintf("action=%s strategy=%s signed=%v", rb.Action, rb.PatchStrategy, rb.SignatureVerified),
+				CreatedAt:    rb.CreatedAt,
 				ManifestYAML: marshalYAMLString(doc),
 			})
 		}

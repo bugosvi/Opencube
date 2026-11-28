@@ -1,0 +1,15 @@
+apiVersion: v2
+name: opencube
+description: OpenCube v0.4.0 — Autonomous Multi-Cluster GitOps Control Plane & Live Fleet Explorer
+type: application
+version: 0.4.0
+appVersion: "v0.4.0"
+keywords:
+  - kubernetes
+  - gitops
+  - argocd
+  - agentic
+  - multi-cluster
+home: https://github.com/bugosvi/Opencube
+sources:
+  - https://github.com/bugosvi/Opencube

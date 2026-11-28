@@ -137,6 +137,17 @@ export interface GuardrailPolicy {
   escalation?: string;
 }
 
+export interface RCAToolStep {
+  turn: number;
+  tool: string;
+  args_summary?: string;
+  output_preview?: string;
+  output_bytes: number;
+  duration_ms: number;
+  truncated?: boolean;
+  error?: string;
+}
+
 export interface RCAReport {
   root_cause: string;
   confidence: number;
@@ -145,6 +156,51 @@ export interface RCAReport {
   provider: string;
   model: string;
   analyzed_at: string;
+  tool_trace?: RCAToolStep[];
+}
+
+export interface Runbook {
+  id: string;
+  tenant_id?: string;
+  name: string;
+  description?: string;
+  cluster_id?: string;
+  signal_types: string[];
+  namespace_pattern?: string;
+  action: string;
+  patch_strategy?: string;
+  patch_params?: Record<string, string>;
+  confidence?: number;
+  priority?: number;
+  signature?: string;
+  signature_verified: boolean;
+  enabled: boolean;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface TunnelStatus {
+  cluster_id: string;
+  connected: boolean;
+  session_id?: string;
+  agent_id?: string;
+  connected_at?: string;
+  last_heartbeat_at?: string;
+  in_flight_count: number;
+  data_source: 'live-tunnel' | 'gitops-projection' | string;
+}
+
+export interface OIDCProviderPublicInfo {
+  name: string;
+  issuer_url: string;
+  login_path: string;
+}
+
+export interface OIDCAuthConfig {
+  enabled: boolean;
+  dev_oidc_enabled: boolean;
+  providers: OIDCProviderPublicInfo[];
 }
 
 export interface Incident {
@@ -205,7 +261,7 @@ export interface Proposal {
   decision_reason: string;
   required_reviewers: number;
   approvals?: string[];
-  status: 'proposed' | 'merging' | 'denied' | 'approved' | 'synced' | 'rejected' | 'failed';
+  status: 'proposed' | 'merging' | 'denied' | 'approved' | 'synced' | 'rejected' | 'failed' | 'rolled_back';
   git_branch?: string;
   git_commit_sha?: string;
   pr_number?: number;
@@ -215,6 +271,14 @@ export interface Proposal {
   monitoring_url?: string;
   argo_ui_url?: string;
   actor_id: string;
+  merged_at?: string;
+  soak_until?: string;
+  verified_at?: string;
+  verified_by?: string;
+  rolled_back_at?: string;
+  rollback_commit_sha?: string;
+  rollback_pr_url?: string;
+  rollback_reason?: string;
   created_at: string;
 }
 
@@ -310,6 +374,8 @@ export interface ClusterSummary {
   mem_capacity_gib: number;
   mem_used_gib: number;
   mem_used_pct: number;
+  tunnel_connected?: boolean;
+  data_source?: 'live-tunnel' | 'gitops-projection' | string;
 }
 
 export interface NodeInfo {
@@ -497,6 +563,7 @@ export type NavSection =
   | 'proposals'
   | 'incidents'
   | 'policies'
+  | 'runbooks'
   | 'sidecars'
   | 'audit'
   | 'fleet-clusters'
@@ -513,6 +580,7 @@ export const NAV_LABELS: Record<NavSection, { group: string; title: string }> = 
   proposals: { group: 'Agentic GitOps & Guardrails', title: 'Proposals & PRs' },
   incidents: { group: 'Agentic GitOps & Guardrails', title: 'Incidents & LLM RCA' },
   policies: { group: 'Agentic GitOps & Guardrails', title: 'Guardrail Policies' },
+  runbooks: { group: 'Agentic GitOps & Guardrails', title: 'Custom Runbooks' },
   sidecars: { group: 'Agentic GitOps & Guardrails', title: 'Opt-In Sidecars' },
   audit: { group: 'Agentic GitOps & Guardrails', title: 'Audit Trail' },
   'fleet-clusters': { group: 'Fleet & Platform', title: 'Cluster Management' },
@@ -560,7 +628,7 @@ export async function apiFetch<T>(path: string, token: string, init?: RequestIni
   const headers: Record<string, string> = {
     ...(init?.headers as Record<string, string> | undefined),
   };
-  if (init?.body) {
+  if (init?.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
   if (token) {
@@ -572,4 +640,85 @@ export async function apiFetch<T>(path: string, token: string, init?: RequestIni
     throw new ApiError(resp.status, (data as { error?: string }).error || `HTTP ${resp.status}`);
   }
   return data as T;
+}
+
+export interface SSEHandlers {
+  onOpen?: (resp: Response) => void;
+  onEvent: (eventType: string, data: string, id?: string) => void;
+  onError?: (err: unknown) => void;
+}
+
+// streamSSE consumes a Server-Sent Events stream using fetch + ReadableStream so
+// Authorization: Bearer <token> is sent strictly in headers (never in URL query strings).
+export async function streamSSE(
+  path: string,
+  token: string,
+  handlers: SSEHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const headers: Record<string, string> = {
+    Accept: 'text/event-stream',
+    'Cache-Control': 'no-cache',
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const resp = await fetch(path, { headers, signal });
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new ApiError(resp.status, (data as { error?: string }).error || `HTTP ${resp.status}`);
+  }
+  handlers.onOpen?.(resp);
+  if (!resp.body) return;
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventType = 'message';
+  let eventId: string | undefined;
+  let dataLines: string[] = [];
+
+  const flushEvent = () => {
+    if (dataLines.length > 0) {
+      handlers.onEvent(eventType || 'message', dataLines.join('\n'), eventId);
+    }
+    eventType = 'message';
+    eventId = undefined;
+    dataLines = [];
+  };
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line === '') {
+          flushEvent();
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        const colonIdx = line.indexOf(':');
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let val = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+        if (val.startsWith(' ')) val = val.slice(1);
+        if (field === 'event') eventType = val;
+        else if (field === 'id') eventId = val;
+        else if (field === 'data') dataLines.push(val);
+      }
+    }
+    flushEvent();
+  } catch (err) {
+    if (signal?.aborted) return;
+    handlers.onError?.(err);
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
 }
