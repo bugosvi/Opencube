@@ -211,3 +211,46 @@ func TestChatOpsQueueSaturationIsNonBlocking(t *testing.T) {
 		t.Fatalf("expected bounded queue to drop excess events without blocking; dropped=%d status=%+v", dropped, d.Status())
 	}
 }
+
+func TestChatOpsConcurrentEnqueueAndCloseAndErrorRedaction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	secretURL := srv.URL + "/services/T000/B000/SUPERSECRETTOKEN123"
+
+	d, err := NewDispatcher(Config{
+		WebhookURL:               secretURL,
+		Provider:                 ProviderSlack,
+		QueueCapacity:            16,
+		Workers:                  2,
+		RequestTimeout:           time.Second,
+		AllowLoopbackHTTPForTest: true,
+	})
+	if err != nil {
+		t.Fatalf("NewDispatcher: %v", err)
+	}
+
+	// Race Enqueue concurrently against Close() — must never panic on closed channel.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				d.Enqueue(Event{EventType: "proposal.created", Title: "race test"})
+			}
+		}()
+	}
+	d.Close()
+	wg.Wait()
+
+	// Shut down server to trigger transport *url.Error and verify secret webhook path is redacted.
+	srv.Close()
+	sendErr := d.SendSync(context.Background(), Event{EventType: "notification.test", Title: "err redact"})
+	if sendErr == nil {
+		t.Fatalf("expected transport error against closed server")
+	}
+	if strings.Contains(sendErr.Error(), "SUPERSECRETTOKEN123") {
+		t.Fatalf("transport error leaked secret webhook path: %v", sendErr)
+	}
+}

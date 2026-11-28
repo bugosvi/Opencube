@@ -35,9 +35,15 @@ func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.Respons
 	if _, err := fmt.Fprint(w, frame); err != nil {
 		return err
 	}
-	flusher.Flush()
 	if rc != nil {
+		if err := rc.Flush(); err != nil {
+			return err
+		}
 		_ = rc.SetWriteDeadline(time.Time{})
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
 	}
 	return nil
 }

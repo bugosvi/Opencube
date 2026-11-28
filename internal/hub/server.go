@@ -174,14 +174,17 @@ func NewServer(cfg Config) *Server {
 	} else {
 		s.tunnel = tunnel.NewBroker(tunnel.BrokerOptions{
 			OnSessionChange: func(clusterID string, connected bool) {
-				tenantID := domain.DefaultTenantID
-				if s.cfg.Store != nil {
-					lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					if cls, err := s.cfg.Store.GetCluster(lookupCtx, clusterID); err == nil && cls != nil && strings.TrimSpace(cls.TenantID) != "" {
-						tenantID = cls.TenantID
-					}
-					cancel()
+				if s.cfg.Store == nil {
+					return
 				}
+				lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				cls, err := s.cfg.Store.GetCluster(lookupCtx, clusterID)
+				cancel()
+				if err != nil || cls == nil {
+					// Never fall back to DefaultTenantID: avoids leaking deleted/unknown tenant cluster IDs to default subscribers.
+					return
+				}
+				tenantID := firstNonEmpty(cls.TenantID, domain.DefaultTenantID)
 				evType := "tunnel.disconnected"
 				if connected {
 					evType = "tunnel.connected"

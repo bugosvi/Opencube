@@ -1096,8 +1096,17 @@ var validRunbookPatchStrategies = map[string]bool{
 }
 
 var sensitiveRunbookParamKeys = []string{
-	"SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY", "AUTH", "CREDENTIAL",
+	"SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY", "PRIVATE_KEY",
+	"AUTH", "CREDENTIAL", "DATABASE_URL", "AWS_", "JWT", "BEARER", "SIGNING",
+	"CONNECTION_STRING", "CONN_STR", "DSN",
 }
+
+var (
+	runbookEnvKeyRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	runbookImageTagRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	runbookCredURIRe  = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@`)
+	runbookSecretValRe = regexp.MustCompile(`(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bglpat-[A-Za-z0-9_-]{16,}|\bsk-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})`)
+)
 
 func isSensitiveRunbookEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
@@ -1105,6 +1114,20 @@ func isSensitiveRunbookEnvKey(key string) bool {
 		if strings.Contains(upper, needle) {
 			return true
 		}
+	}
+	return false
+}
+
+func isSensitiveRunbookEnvValue(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return false
+	}
+	if runbookSecretValRe.MatchString(v) || runbookCredURIRe.MatchString(v) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(v), "bearer ") {
+		return true
 	}
 	return false
 }
@@ -1222,13 +1245,24 @@ func (rb *Runbook) Validate() error {
 			return fmt.Errorf("runbook patch_params.probe_delay_seconds must be an integer between 1 and 600")
 		}
 	}
+	if raw := strings.TrimSpace(rb.PatchParams["target_image_tag"]); raw != "" {
+		if !runbookImageTagRe.MatchString(raw) {
+			return fmt.Errorf("runbook patch_params.target_image_tag %q is invalid", raw)
+		}
+	}
 	if rb.Action == "set-env" {
 		ek := strings.TrimSpace(rb.PatchParams["env_key"])
 		if ek == "" {
 			return errors.New("runbook action 'set-env' requires patch_params.env_key")
 		}
+		if !runbookEnvKeyRe.MatchString(ek) {
+			return fmt.Errorf("runbook patch_params.env_key %q must be a valid POSIX environment variable identifier", ek)
+		}
 		if isSensitiveRunbookEnvKey(ek) {
 			return fmt.Errorf("runbook patch_params.env_key %q is forbidden: runbooks must never inject secrets or credentials", ek)
+		}
+		if isSensitiveRunbookEnvValue(rb.PatchParams["env_value"]) {
+			return errors.New("runbook patch_params.env_value is forbidden: appears to contain embedded credentials or secret material")
 		}
 	}
 	if rb.Action == "annotate-pod-template" {
@@ -1263,6 +1297,7 @@ type runbookCanonicalPayload struct {
 	PatchParams      map[string]string `json:"patch_params,omitempty"`
 	Confidence       float64           `json:"confidence"`
 	Priority         int               `json:"priority"`
+	Enabled          bool              `json:"enabled"`
 }
 
 func runbookSigningBytes(rb *Runbook) []byte {
@@ -1293,6 +1328,7 @@ func runbookSigningBytes(rb *Runbook) []byte {
 		PatchParams:      rb.PatchParams,
 		Confidence:       conf,
 		Priority:         prio,
+		Enabled:          rb.Enabled,
 	}
 	raw, _ := json.Marshal(payload)
 	return raw

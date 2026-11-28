@@ -1,4 +1,7 @@
 {{- if .Values.hub.ingress.enabled }}
+{{- $defaultAnnotations := dict "nginx.ingress.kubernetes.io/proxy-buffering" "off" "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600" "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600" }}
+{{- $userAnnotations := .Values.hub.ingress.annotations | default (dict) }}
+{{- $mergedAnnotations := mergeOverwrite $defaultAnnotations $userAnnotations }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -7,12 +10,7 @@ metadata:
     {{- include "opencube.labels" . | nindent 4 }}
     {{- include "opencube.hubSelectorLabels" . | nindent 4 }}
   annotations:
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    {{- with .Values.hub.ingress.annotations }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml $mergedAnnotations | nindent 4 }}
 spec:
   {{- if .Values.hub.ingress.className }}
   ingressClassName: {{ .Values.hub.ingress.className }}

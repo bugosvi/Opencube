@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	eventSubBufferSize     = 64
-	sseKeepaliveInterval   = 20 * time.Second
-	logStreamPollInterval  = 1500 * time.Millisecond
-	logStreamDedupRingSize = 2048
+	eventSubBufferSize       = 64
+	sseKeepaliveInterval     = 20 * time.Second
+	logStreamPollInterval    = 1500 * time.Millisecond
+	logStreamDedupRingSize   = 2048
+	maxLogStreamsPerCluster  = 8
+	maxLogStreamsPerActor    = 4
 )
 
 // StreamEvent represents a tenant-scoped control-plane SSE event.
@@ -43,16 +45,63 @@ type eventSubscriber struct {
 	ch            chan StreamEvent
 }
 
-// EventBroker fans out control-plane lifecycle events to tenant-isolated SSE subscribers.
+// EventBroker fans out control-plane lifecycle events to tenant-isolated SSE subscribers
+// and bounds concurrent live pod log streams per cluster and per user.
 type EventBroker struct {
-	mu   sync.RWMutex
-	subs map[string]*eventSubscriber
+	mu                sync.RWMutex
+	subs              map[string]*eventSubscriber
+	clusterLogStreams map[string]int
+	actorLogStreams   map[string]int
 }
 
 func NewEventBroker() *EventBroker {
 	return &EventBroker{
-		subs: make(map[string]*eventSubscriber),
+		subs:              make(map[string]*eventSubscriber),
+		clusterLogStreams: make(map[string]int),
+		actorLogStreams:   make(map[string]int),
 	}
+}
+
+// AcquireLogStream reserves a concurrent SSE pod-log stream slot for (clusterID, actorID).
+// Returns (releaseFn, true) on success, or (nil, false) when per-cluster or per-actor limits are reached.
+func (eb *EventBroker) AcquireLogStream(clusterID, actorID string) (func(), bool) {
+	if eb == nil {
+		return func() {}, true
+	}
+	eb.mu.Lock()
+	defer eb.mu.Unlock()
+	if eb.clusterLogStreams == nil {
+		eb.clusterLogStreams = make(map[string]int)
+	}
+	if eb.actorLogStreams == nil {
+		eb.actorLogStreams = make(map[string]int)
+	}
+	if eb.clusterLogStreams[clusterID] >= maxLogStreamsPerCluster || (actorID != "" && eb.actorLogStreams[actorID] >= maxLogStreamsPerActor) {
+		return nil, false
+	}
+	eb.clusterLogStreams[clusterID]++
+	if actorID != "" {
+		eb.actorLogStreams[actorID]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			eb.mu.Lock()
+			defer eb.mu.Unlock()
+			if eb.clusterLogStreams[clusterID] <= 1 {
+				delete(eb.clusterLogStreams, clusterID)
+			} else {
+				eb.clusterLogStreams[clusterID]--
+			}
+			if actorID != "" {
+				if eb.actorLogStreams[actorID] <= 1 {
+					delete(eb.actorLogStreams, actorID)
+				} else {
+					eb.actorLogStreams[actorID]--
+				}
+			}
+		})
+	}, true
 }
 
 func (eb *EventBroker) Subscribe(tenantID string, isAdmin bool, clusterFilter string) (<-chan StreamEvent, func()) {
@@ -317,6 +366,18 @@ func (s *Server) handleStreamPodLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	actorID := ""
+	if princ != nil {
+		actorID = princ.ActorID
+	}
+	releaseStream, allowed := s.events.AcquireLogStream(cls.ID, actorID)
+	if !allowed {
+		writeError(w, http.StatusTooManyRequests, "too many concurrent pod log streams for this cluster or user")
+		return
+	}
+	defer releaseStream()
+
 	useLive := s.shouldUseLiveTunnel(r, cls.ID)
 	dataSource := tunnel.DataSourceGitOpsProjection
 	if useLive {
@@ -391,13 +452,15 @@ func (s *Server) handleStreamPodLogs(w http.ResponseWriter, r *http.Request) {
 
 	ring := newLogDedupRing(logStreamDedupRingSize)
 	fetchAndEmit := func(sinceSeconds int) bool {
+		// Always request timestamps=true from the agent so repeated identical log messages
+		// at distinct instants are not falsely collapsed by logDedupRing when timestamps=false.
 		params := map[string]string{
 			"namespace":  ns,
 			"pod":        pod,
 			"container":  container,
 			"tail":       strconv.Itoa(clampedTail),
 			"search":     search,
-			"timestamps": strconv.FormatBool(timestamps),
+			"timestamps": "true",
 		}
 		if sinceSeconds > 0 {
 			params["since_seconds"] = strconv.Itoa(sinceSeconds)
@@ -410,6 +473,9 @@ func (s *Server) handleStreamPodLogs(w http.ResponseWriter, r *http.Request) {
 		for _, line := range logsRes.Lines {
 			if !ring.addIfNew(line) {
 				continue
+			}
+			if !timestamps {
+				line.Timestamp = ""
 			}
 			if err := emitLine(line); err != nil {
 				return false

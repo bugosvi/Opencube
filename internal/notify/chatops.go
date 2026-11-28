@@ -93,7 +93,8 @@ type Dispatcher struct {
 
 	queue     chan Event
 	closeOnce sync.Once
-	closed    atomic.Bool
+	mu        sync.RWMutex
+	closed    bool
 	wg        sync.WaitGroup
 
 	sentCount    atomic.Int64
@@ -251,9 +252,14 @@ func ValidateWebhookURL(rawURL string, allowLoopbackHTTP bool) (*url.URL, error)
 }
 
 var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	awsV6Meta   = netip.MustParseAddr("fd00:ec2::254")
-	aliMeta     = netip.MustParseAddr("100.100.100.200")
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix    = netip.MustParsePrefix("0.0.0.0/8")
+	benchmarkPrefix  = netip.MustParsePrefix("198.18.0.0/15")
+	reservedV4Prefix = netip.MustParsePrefix("240.0.0.0/4")
+	nat64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local       = netip.MustParsePrefix("64:ff9b:1::/48")
+	awsV6Meta        = netip.MustParseAddr("fd00:ec2::254")
+	aliMeta          = netip.MustParseAddr("100.100.100.200")
 )
 
 func isForbiddenIP(addr netip.Addr) bool {
@@ -266,7 +272,14 @@ func isForbiddenIP(addr netip.Addr) bool {
 		addr.IsInterfaceLocalMulticast() {
 		return true
 	}
-	if cgnatPrefix.Contains(addr) || addr == awsV6Meta || addr == aliMeta {
+	if cgnatPrefix.Contains(addr) ||
+		thisNetPrefix.Contains(addr) ||
+		benchmarkPrefix.Contains(addr) ||
+		reservedV4Prefix.Contains(addr) ||
+		nat64WellKnown.Contains(addr) ||
+		nat64Local.Contains(addr) ||
+		addr == awsV6Meta ||
+		addr == aliMeta {
 		return true
 	}
 	return false
@@ -341,11 +354,16 @@ func (d *Dispatcher) Status() ConfigStatus {
 // Enqueue schedules a ChatOps notification asynchronously without blocking the caller.
 // Returns false if notifications are disabled, closed, or the bounded queue is full.
 func (d *Dispatcher) Enqueue(ev Event) bool {
-	if d == nil || !d.enabled || d.closed.Load() {
+	if d == nil || !d.enabled {
 		return false
 	}
 	if ev.TimestampUTC.IsZero() {
 		ev.TimestampUTC = time.Now().UTC()
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return false
 	}
 	select {
 	case d.queue <- ev:
@@ -376,8 +394,10 @@ func (d *Dispatcher) Close() {
 		return
 	}
 	d.closeOnce.Do(func() {
-		d.closed.Store(true)
+		d.mu.Lock()
+		d.closed = true
 		close(d.queue)
+		d.mu.Unlock()
 		d.wg.Wait()
 	})
 }
@@ -389,6 +409,23 @@ func (d *Dispatcher) worker() {
 		_ = d.deliver(ctx, ev)
 		cancel()
 	}
+}
+
+func (d *Dispatcher) sanitizeDeliveryError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		redacted := *uerr
+		if d.webhookHost != "" {
+			redacted.URL = "https://" + d.webhookHost + "/[REDACTED]"
+		} else {
+			redacted.URL = "[REDACTED]"
+		}
+		return &redacted
+	}
+	return err
 }
 
 func (d *Dispatcher) deliver(ctx context.Context, ev Event) error {
@@ -407,7 +444,7 @@ func (d *Dispatcher) deliver(ctx context.Context, ev Event) error {
 		if d.onDelivery != nil {
 			d.onDelivery(d.provider, "error")
 		}
-		return err
+		return d.sanitizeDeliveryError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "OpenCube-Hub/v0.4.0")
@@ -423,7 +460,7 @@ func (d *Dispatcher) deliver(ctx context.Context, ev Event) error {
 		if d.onDelivery != nil {
 			d.onDelivery(d.provider, "error")
 		}
-		return err
+		return d.sanitizeDeliveryError(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))

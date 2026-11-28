@@ -100,6 +100,8 @@ export function PodDrawer({
   const activeTargetKeyRef = useRef<string>(targetKey);
   const latestContainersRef = useRef<string[]>(target.containers);
   latestContainersRef.current = target.containers;
+  const containersStateRef = useRef<string[]>(containers);
+  containersStateRef.current = containers;
 
   // Reset pod-scoped state strictly when the target pod identity changes
   useEffect(() => {
@@ -166,7 +168,11 @@ export function PodDrawer({
       if (ctrl.signal.aborted || activeTargetKeyRef.current !== reqKey || logsCtrlRef.current !== ctrl) return;
       setLogsData(res);
       if (res.containers && res.containers.length > 0) {
-        setContainers(res.containers);
+        setContainers((prev) =>
+          prev.length === res.containers.length && prev.every((c, i) => c === res.containers[i])
+            ? prev
+            : res.containers
+        );
         if (!selectedContainer) {
           setSelectedContainer(res.container || res.containers[0]);
         }
@@ -206,12 +212,13 @@ export function PodDrawer({
     setLogsError('');
     setStreamNotice('Connecting live log stream...');
     setLogsLoading(true);
+    const knownContainers = containersStateRef.current;
     setLogsData((prev) => ({
       cluster_id: target.clusterId,
       namespace: target.namespace,
       pod: target.pod,
-      container: selectedContainer || prev?.container || containers[0] || 'app',
-      containers: prev?.containers || containers,
+      container: selectedContainer || prev?.container || knownContainers[0] || 'app',
+      containers: prev?.containers || knownContainers,
       has_sidecar: prev?.has_sidecar || false,
       lines: [],
     }));
@@ -251,7 +258,7 @@ export function PodDrawer({
                   namespace: target.namespace,
                   pod: target.pod,
                   container: prev?.container || selectedContainer || 'app',
-                  containers: prev?.containers || containers,
+                  containers: prev?.containers || containersStateRef.current,
                   has_sidecar: prev?.has_sidecar || false,
                   lines: capped,
                 };
@@ -284,7 +291,7 @@ export function PodDrawer({
     return () => {
       ctrl.abort();
     };
-  }, [activeTab, minimized, followLogs, fetchLogs, targetKey, target.clusterId, target.namespace, target.pod, selectedContainer, tail, timestamps, search, token, onUnauthorized, containers]);
+  }, [activeTab, minimized, followLogs, fetchLogs, targetKey, target.clusterId, target.namespace, target.pod, selectedContainer, tail, timestamps, search, token, onUnauthorized]);
 
   useEffect(() => {
     if (followLogs && logsScrollRef.current) {

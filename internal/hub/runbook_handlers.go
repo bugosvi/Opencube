@@ -38,6 +38,9 @@ func (s *Server) handleListRunbooks(w http.ResponseWriter, r *http.Request) {
 	key := s.runbookSigningKey()
 	for i := range list {
 		list[i].SignatureVerified = domain.VerifyRunbookSignature(&list[i], key)
+		if princ.Role != auth.RoleAdmin {
+			list[i].Signature = ""
+		}
 	}
 	if list == nil {
 		list = []domain.Runbook{}
@@ -62,6 +65,9 @@ func (s *Server) handleGetRunbook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rb.SignatureVerified = domain.VerifyRunbookSignature(rb, s.runbookSigningKey())
+	if princ.Role != auth.RoleAdmin {
+		rb.Signature = ""
+	}
 	writeJSON(w, http.StatusOK, rb)
 }
 
@@ -128,11 +134,15 @@ func (s *Server) handleUpsertRunbook(w http.ResponseWriter, r *http.Request) {
 
 	signRequested := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("sign")), "true")
 	key := s.runbookSigningKey()
-	if signRequested {
-		if princ.Role != auth.RoleAdmin {
+	if princ.Role != auth.RoleAdmin {
+		if signRequested {
 			writeError(w, http.StatusForbidden, "only platform admins may cryptographically sign runbooks via ?sign=true")
 			return
 		}
+		// Never allow non-admins to replay or supply a cryptographic signature.
+		rb.Signature = ""
+		rb.SignatureVerified = false
+	} else if signRequested {
 		rb.Signature = domain.SignRunbook(&rb, key)
 		rb.SignatureVerified = domain.VerifyRunbookSignature(&rb, key)
 	} else {

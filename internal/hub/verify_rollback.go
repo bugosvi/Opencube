@@ -56,12 +56,29 @@ func (s *Server) checkAndTriggerAutoRollback(ctx context.Context, cls *domain.Cl
 		return nil, false
 	}
 
-	target := soaking[0]
+	// Only roll back if the signal was actually observed AFTER the proposal was merged,
+	// preventing pre-merge or batched outage signals from reverting a brand-new auto-git fix.
+	var target *domain.Proposal
+	for i := range soaking {
+		cand := &soaking[i]
+		if cand.MergedAt == nil {
+			continue
+		}
+		if !sig.ObservedAt.IsZero() && !sig.ObservedAt.After(*cand.MergedAt) {
+			continue
+		}
+		target = cand
+		break
+	}
+	if target == nil {
+		return nil, false
+	}
+
 	reason := fmt.Sprintf("recurring %s (%s) signal %s on %s/%s during active soak window (until %s): %s",
 		sig.Severity, sig.Type, sig.ID, sig.Namespace, sig.ResourceName,
 		target.SoakUntil.UTC().Format(time.RFC3339), sig.Message)
 
-	rolledBack, rerr := s.executeProposalRollback(ctx, cls, &target, "guardrails:soak-verifier", "guardrails", reason, true)
+	rolledBack, rerr := s.executeProposalRollback(ctx, cls, target, "guardrails:soak-verifier", "guardrails", reason, true)
 	if rerr != nil {
 		if errors.Is(rerr, store.ErrProposalAlreadyRolledBack) {
 			return nil, false
@@ -101,7 +118,11 @@ func (s *Server) executeProposalRollback(ctx context.Context, cls *domain.Cluste
 
 	revRes, err := s.cfg.GitBridge.RevertProposalMerge(ctx, cls.GitBinding, prop.GitCommitSHA, reason)
 	if err != nil {
-		_ = s.cfg.Store.RevertProposalRollbackClaim(ctx, prop.ID, prevStatus)
+		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if rerr := s.cfg.Store.RevertProposalRollbackClaim(revertCtx, prop.ID, prevStatus); rerr != nil {
+			log.Printf("opencube-hub: failed to revert rollback claim for proposal %s: %v", prop.ID, rerr)
+		}
 		return nil, fmt.Errorf("git revert merge commit %s: %w", shortSHA(prop.GitCommitSHA), err)
 	}
 

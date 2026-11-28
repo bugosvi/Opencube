@@ -653,17 +653,31 @@ func EvaluatePodExecCommand(command string, sidecarPort int) ([]string, string, 
 
 	case "wget":
 		targetURL := ""
-		for _, a := range args {
-			if a == "-" || strings.HasPrefix(a, "-") {
-				if !allFlagsIn([]string{a}, "-q", "-O", "-", "-qO-", "--quiet") {
-					return nil, formatExecDenyReason(fmt.Sprintf("wget flag %q is forbidden in read-only diagnostic mode", a)), false
+		stdoutOnly := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "-qO-" || a == "-O-":
+				stdoutOnly = true
+			case a == "-O":
+				if i+1 >= len(args) || args[i+1] != "-" {
+					return nil, formatExecDenyReason("wget -O must write strictly to stdout (-O -)"), false
 				}
-				continue
+				stdoutOnly = true
+				i++ // consume "-"
+			case a == "-q" || a == "--quiet" || a == "--max-redirect=0":
+				// safe read-only flag
+			case strings.HasPrefix(a, "-"):
+				return nil, formatExecDenyReason(fmt.Sprintf("wget flag %q is forbidden in read-only diagnostic mode", a)), false
+			default:
+				if targetURL != "" {
+					return nil, formatExecDenyReason("multiple URLs in wget are forbidden"), false
+				}
+				targetURL = a
 			}
-			if targetURL != "" {
-				return nil, formatExecDenyReason("multiple URLs in wget are forbidden"), false
-			}
-			targetURL = a
+		}
+		if !stdoutOnly {
+			return nil, formatExecDenyReason("wget must specify stdout-only output (-qO- or -O -) to prevent container filesystem writes"), false
 		}
 		if isAllowlistedLoopbackDiagURL(targetURL, sidecarPort) {
 			return tokens, "", true

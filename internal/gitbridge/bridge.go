@@ -475,6 +475,12 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 		Parents []struct {
 			SHA string `json:"sha"`
 		} `json:"parents"`
+		Files []struct {
+			Filename         string `json:"filename"`
+			Status           string `json:"status"`
+			SHA              string `json:"sha"`
+			PreviousFilename string `json:"previous_filename"`
+		} `json:"files"`
 	}
 	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/commits/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha)), nil, &commitResp, true); err != nil {
 		return nil, fmt.Errorf("github get commit %s: %w", sha, err)
@@ -482,16 +488,10 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 	if len(commitResp.Parents) == 0 {
 		return nil, fmt.Errorf("github commit %s has no parent to revert to", sha)
 	}
+	if len(commitResp.Files) == 0 {
+		return nil, fmt.Errorf("github commit %s has no modified files to revert", sha)
+	}
 	parentSHA := commitResp.Parents[0].SHA
-
-	var parentCommit struct {
-		Tree struct {
-			SHA string `json:"sha"`
-		} `json:"tree"`
-	}
-	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/commits/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(parentSHA)), nil, &parentCommit, true); err != nil {
-		return nil, fmt.Errorf("github get parent commit %s: %w", parentSHA, err)
-	}
 
 	var baseRef struct {
 		Object struct {
@@ -500,6 +500,85 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 	}
 	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(baseBranch)), nil, &baseRef, true); err != nil {
 		return nil, fmt.Errorf("github get base ref: %w", err)
+	}
+
+	var baseCommit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/commits/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(baseRef.Object.SHA)), nil, &baseCommit, true); err != nil {
+		return nil, fmt.Errorf("github get base commit %s: %w", baseRef.Object.SHA, err)
+	}
+
+	// Build a surgical tree on top of the current base_tree touching ONLY files modified by sha.
+	// If any touched file was modified again on baseBranch after sha, abort cleanly instead of
+	// overwriting unrelated changes.
+	treeEntries := make([]map[string]any, 0, len(commitResp.Files))
+	for _, f := range commitResp.Files {
+		filePath := strings.TrimSpace(f.Filename)
+		if filePath == "" {
+			continue
+		}
+		if baseRef.Object.SHA != sha && f.Status != "removed" {
+			var curContent struct {
+				SHA string `json:"sha"`
+			}
+			if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(filePath), url.QueryEscape(baseRef.Object.SHA)), nil, &curContent, true); err != nil {
+				return nil, fmt.Errorf("github verify current file %s on %s: %w", filePath, baseBranch, err)
+			}
+			if f.SHA != "" && curContent.SHA != "" && curContent.SHA != f.SHA {
+				return nil, fmt.Errorf("rollback conflict: %s was modified on %s after commit %s", filePath, baseBranch, sha)
+			}
+		}
+
+		if f.Status == "added" {
+			treeEntries = append(treeEntries, map[string]any{
+				"path": filePath,
+				"mode": "100644",
+				"type": "blob",
+				"sha":  nil,
+			})
+			continue
+		}
+
+		restorePath := filePath
+		if f.Status == "renamed" && strings.TrimSpace(f.PreviousFilename) != "" {
+			// Remove the new name and restore the previous name from parentSHA.
+			treeEntries = append(treeEntries, map[string]any{
+				"path": filePath,
+				"mode": "100644",
+				"type": "blob",
+				"sha":  nil,
+			})
+			restorePath = strings.TrimSpace(f.PreviousFilename)
+		}
+
+		var parentContent struct {
+			SHA string `json:"sha"`
+		}
+		if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(restorePath), url.QueryEscape(parentSHA)), nil, &parentContent, true); err != nil {
+			return nil, fmt.Errorf("github get parent blob for %s at %s: %w", restorePath, parentSHA, err)
+		}
+		treeEntries = append(treeEntries, map[string]any{
+			"path": restorePath,
+			"mode": "100644",
+			"type": "blob",
+			"sha":  parentContent.SHA,
+		})
+	}
+	if len(treeEntries) == 0 {
+		return nil, fmt.Errorf("github commit %s produced no revertible tree entries", sha)
+	}
+
+	var newTree struct {
+		SHA string `json:"sha"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/trees", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
+		"base_tree": baseCommit.Tree.SHA,
+		"tree":      treeEntries,
+	}, &newTree, true); err != nil {
+		return nil, fmt.Errorf("github create surgical revert tree: %w", err)
 	}
 
 	short := sha
@@ -515,18 +594,23 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 	}
 	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/commits", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
 		"message": msg,
-		"tree":    parentCommit.Tree.SHA,
+		"tree":    newTree.SHA,
 		"parents": []string{baseRef.Object.SHA},
 	}, &createdCommit, true); err != nil {
 		return nil, fmt.Errorf("github create revert commit: %w", err)
 	}
 
-	rollbackBranch := fmt.Sprintf("opencube/rollback/%s", short)
+	rollbackBranch := fmt.Sprintf("opencube/rollback/%s-%d", short, time.Now().UTC().UnixNano())
 	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/refs", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
 		"ref": "refs/heads/" + rollbackBranch,
 		"sha": createdCommit.SHA,
 	}, nil, true); err != nil {
 		return nil, fmt.Errorf("github create rollback branch: %w", err)
+	}
+	cleanupBranch := func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = b.doJSON(cleanCtx, http.MethodDelete, fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(rollbackBranch)), nil, nil, true)
 	}
 
 	var prResp struct {
@@ -539,6 +623,7 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 		"base":  baseBranch,
 		"body":  msg,
 	}, &prResp, true); err != nil {
+		cleanupBranch()
 		return nil, fmt.Errorf("github create rollback PR: %w", err)
 	}
 
@@ -549,6 +634,7 @@ func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBindi
 		"commit_title": fmt.Sprintf("Revert %s", short),
 		"merge_method": "merge",
 	}, &mergeResp, true); err != nil {
+		cleanupBranch()
 		return nil, fmt.Errorf("github merge rollback PR: %w", err)
 	}
 	finalSHA := mergeResp.SHA

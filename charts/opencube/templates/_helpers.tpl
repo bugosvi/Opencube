@@ -41,15 +41,23 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
-Enforce PostgreSQL HA requirement: SQLite uses a local single-writer file and MUST NOT run
-with multiple Hub replicas or HPA enabled.
+Enforce PostgreSQL HA requirements:
+1. SQLite uses a local single-writer file and MUST NOT run with multiple Hub replicas or HPA enabled.
+2. PostgreSQL requires hub.databaseUrl or hub.existingSecret.
+3. Multi-replica HA requires a shared signing secret (hub.existingSecret or >=16-char hub.signingSecret)
+   so JWT sessions, agent tokens, and OIDC PKCE state work across all replicas.
 */}}
 {{- define "opencube.validateStorageHA" -}}
 {{- $driver := lower (default "sqlite" .Values.hub.db.driver) -}}
-{{- if and (eq $driver "sqlite") (or (gt (int .Values.hub.replicas) 1) .Values.hub.autoscaling.enabled) -}}
+{{- $isPG := or (eq $driver "postgres") (eq $driver "postgresql") -}}
+{{- $isHA := or (gt (int .Values.hub.replicas) 1) .Values.hub.autoscaling.enabled -}}
+{{- if and (eq $driver "sqlite") $isHA -}}
 {{- fail "Invalid OpenCube HA configuration: hub.db.driver=sqlite only supports hub.replicas=1 with hub.autoscaling.enabled=false. Set hub.db.driver=postgres and configure hub.databaseUrl (or hub.existingSecret) for multi-replica deployments." -}}
 {{- end -}}
-{{- if and (eq $driver "postgres") (not .Values.hub.existingSecret) (not .Values.hub.databaseUrl) -}}
+{{- if and $isPG (not .Values.hub.existingSecret) (not .Values.hub.databaseUrl) -}}
 {{- fail "Invalid OpenCube PostgreSQL configuration: hub.databaseUrl or hub.existingSecret must be provided when hub.db.driver=postgres." -}}
+{{- end -}}
+{{- if and $isHA (not .Values.hub.existingSecret) (lt (len (default "" .Values.hub.signingSecret)) 16) -}}
+{{- fail "Invalid OpenCube HA configuration: multi-replica deployments require hub.existingSecret or a shared hub.signingSecret of at least 16 characters." -}}
 {{- end -}}
 {{- end -}}

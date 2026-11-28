@@ -7,6 +7,8 @@ hub:
     pullPolicy: IfNotPresent
 
   publicUrl: "http://opencube-hub.opencube-system.svc.cluster.local:8080"
+  corsAllowedOrigins: ""
+  agentImage: ""
   soakDuration: "15m"
   enableDevOidc: false
   existingSecret: ""

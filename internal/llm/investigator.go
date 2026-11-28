@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -112,8 +113,9 @@ func rcaToolDefinitions() []map[string]any {
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"namespace": map[string]any{"type": "string", "description": "Kubernetes namespace"},
-						"limit":     map[string]any{"type": "integer", "description": "Maximum number of events (1-25)"},
+						"namespace":     map[string]any{"type": "string", "description": "Kubernetes namespace"},
+						"resource_name": map[string]any{"type": "string", "description": "Optional workload or pod name filter"},
+						"limit":         map[string]any{"type": "integer", "description": "Maximum number of events (1-25)"},
 					},
 				},
 			},
@@ -636,19 +638,37 @@ func summarizeToolArgs(raw json.RawMessage) string {
 	return truncateText(s, 180)
 }
 
+var (
+	llmAuthSchemeTokenRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"',;}\]]+)`)
+	llmBearerTokenRe     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	llmCredURIRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)`)
+	llmSecretPrefixRe    = regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`)
+	llmSensitiveKVRe     = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|database_url|aws_secret_access_key|secret_key)\s*[:=]\s*)([^\s"',;}\]]+)`)
+)
+
 func scrubToolOutput(raw string) string {
 	lines := strings.Split(raw, "\n")
+	inPEM := false
 	for i, line := range lines {
 		upper := strings.ToUpper(line)
-		if strings.Contains(upper, "BEGIN PRIVATE KEY") ||
-			strings.Contains(upper, "BEGIN RSA PRIVATE KEY") ||
-			strings.Contains(upper, "AUTHORIZATION: BEARER") ||
-			strings.Contains(upper, "AWS_SECRET_ACCESS_KEY") ||
-			strings.Contains(upper, "PASSWORD=") ||
-			strings.Contains(upper, "API_KEY=") ||
-			strings.Contains(upper, "SECRET_KEY=") {
-			lines[i] = "[REDACTED-SENSITIVE-LINE]"
+		if strings.Contains(upper, "-----BEGIN ") && strings.Contains(upper, "PRIVATE KEY-----") {
+			inPEM = true
+			lines[i] = "[REDACTED-PRIVATE-KEY]"
+			continue
 		}
+		if inPEM {
+			lines[i] = "[REDACTED-PRIVATE-KEY]"
+			if strings.Contains(upper, "-----END ") && strings.Contains(upper, "PRIVATE KEY-----") {
+				inPEM = false
+			}
+			continue
+		}
+		line = llmAuthSchemeTokenRe.ReplaceAllString(line, "${1}[REDACTED]")
+		line = llmBearerTokenRe.ReplaceAllString(line, "${1}[REDACTED]")
+		line = llmCredURIRe.ReplaceAllString(line, "${1}[REDACTED]${3}")
+		line = llmSecretPrefixRe.ReplaceAllString(line, "[REDACTED]")
+		line = llmSensitiveKVRe.ReplaceAllString(line, "${1}[REDACTED]")
+		lines[i] = line
 	}
 	return strings.Join(lines, "\n")
 }
