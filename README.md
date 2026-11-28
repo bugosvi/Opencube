@@ -6,6 +6,8 @@ Instead of manual firefighting or risky live cluster mutations, OpenCube pairs *
 
 **Live Interactive Demo:** [https://opencube-demo.onrender.com](https://opencube-demo.onrender.com) *(Sign in on the Dev OIDC screen as `sre@opencube.io` / `admin`; Render free-tier instances wake up and auto-seed in ~30–50s after idle spin-down).*
 
+![OpenCube Cluster Explorer Dashboard](docs/screenshots/cluster-dashboard.png)
+
 ---
 
 ## The Agentic Loop: What OpenCube Does — and Does Not Do
@@ -45,6 +47,30 @@ OpenCube automates the operational loop (**Observe → Diagnose → Propose / Au
 - **Zero-Trust Identity:** Least-privilege read-only `opencube-agent`, SPIFFE/SPIRE JWT-SVID cluster-agent attestation (`--spiffe-trust-domain`, `--spiffe-jwks-url`), and multi-IdP OIDC with group-to-role/tenant mapping.
 - **Soft Multi-Tenancy & Hub-of-Hubs:** Tenant-scoped isolation across APIs, policies, and audit trails with `allowed_git_orgs` and `max_clusters` quotas (`opencube tenant ...`).
 - **Immutable Audit Trail & Air-Gap Ready:** Trigger-protected append-only SQLite `audit_events` ledger, secret-free Provider Registry, and full Air-Gap + SPIRE deployment manifests under [`deploy/airgap/`](deploy/airgap/).
+
+---
+
+## Screenshots
+
+### Workloads, Pods & Guarded Diagnostic Pod Shell
+Inspect pods, stream logs, run allowlisted read-only diagnostics (`free -m`), and see OpenCube Guardrails block destructive commands (`rm -rf /tmp`) in real time:
+
+![Workloads and Guarded Diagnostic Pod Shell](docs/screenshots/guarded-pod-shell.png)
+
+### CRDs Explorer & Live YAML Inspector
+Browse registered `opencube.io`, `argoproj.io`, and `cluster.x-k8s.io` CRDs and inspect live Custom Resource manifests:
+
+![CRDs Explorer and Live YAML Inspector](docs/screenshots/crds-explorer.png)
+
+### Agentic GitOps Proposals & Unified YAML Diff
+Review declarative remediation PRs with Hybrid RCA summaries, reviewer quorum enforcement, and Argo CD reconciliation status:
+
+![Agentic GitOps Proposals and Unified YAML Diff](docs/screenshots/gitops-proposals-diff.png)
+
+### Immutable Audit Trail
+Every cluster import, CAPI provision, policy evaluation, `auto-git` merge, kubeconfig export, and diagnostic shell execution is recorded in a trigger-protected SQLite ledger:
+
+![Immutable Audit Trail](docs/screenshots/immutable-audit-trail.png)
 
 ---
 
