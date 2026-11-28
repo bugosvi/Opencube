@@ -19,6 +19,8 @@ import (
 	"github.com/bugosvi/Opencube/internal/gitbridge"
 	"github.com/bugosvi/Opencube/internal/guardrails"
 	"github.com/bugosvi/Opencube/internal/llm"
+	"github.com/bugosvi/Opencube/internal/providers"
+	"github.com/bugosvi/Opencube/internal/rancher"
 	"github.com/bugosvi/Opencube/internal/rules"
 	"github.com/bugosvi/Opencube/internal/sidecar"
 	"github.com/bugosvi/Opencube/internal/signals"
@@ -27,7 +29,7 @@ import (
 )
 
 const (
-	Version                     = "v0.2.0"
+	Version                     = "v0.3.0"
 	maxRequestBytes             = 1 << 20 // 1 MiB
 	deterministicRuleConfidence = 0.92
 	maxWebhookBatchSize         = 50
@@ -38,6 +40,7 @@ const (
 var (
 	rolesHumanAll   = []auth.Role{auth.RoleAdmin, auth.RoleOperator, auth.RoleViewer}
 	rolesHumanWrite = []auth.Role{auth.RoleAdmin, auth.RoleOperator}
+	rolesAdminOnly  = []auth.Role{auth.RoleAdmin}
 	rolesHeartbeat  = []auth.Role{auth.RoleAgent, auth.RoleAdmin}
 	rolesSignal     = []auth.Role{auth.RoleAgent, auth.RoleOperator, auth.RoleAdmin}
 )
@@ -45,6 +48,7 @@ var (
 type Config struct {
 	HubMode            domain.HubMode
 	PublicHubURL       string
+	AgentImage         string
 	CORSAllowedOrigins []string
 	Store              *store.Store
 	Auth               *auth.Authenticator
@@ -53,6 +57,8 @@ type Config struct {
 	Investigator       *llm.Investigator
 	SidecarInjector    *sidecar.Injector
 	CAPIProvisioner    *capi.Provisioner
+	RancherAdapter     *rancher.Adapter
+	ProviderRegistry   *providers.Registry
 	GitBridge          *gitbridge.Bridge
 	ArgoAdapter        *argocd.Adapter
 	UIFS               fs.FS // optional embedded or disk SPA filesystem
@@ -82,6 +88,45 @@ func NewServer(cfg Config) *Server {
 	}
 	if cfg.CAPIProvisioner == nil {
 		cfg.CAPIProvisioner = capi.NewProvisioner()
+	}
+	if cfg.ProviderRegistry == nil {
+		var oidcNames []string
+		var spiffeDomain string
+		var spiffeActive, devOIDC bool
+		if cfg.Auth != nil {
+			for _, idp := range cfg.Auth.ConfiguredOIDCProviders() {
+				oidcNames = append(oidcNames, firstNonEmpty(idp.Name, idp.IssuerURL))
+			}
+			spiffeActive, spiffeDomain, _ = cfg.Auth.SPIFFEInfo()
+			devOIDC = cfg.Auth.DevOIDCEnabled()
+		}
+		var llmActive bool
+		var llmModel, llmProv string
+		if cfg.Investigator != nil && cfg.Investigator.HasRemoteEndpoint() {
+			llmActive = true
+			llmModel = cfg.Investigator.Model()
+			llmProv = llm.ProviderOpenAICompat
+		}
+		var rancherActive bool
+		var rancherURL string
+		if cfg.RancherAdapter != nil && cfg.RancherAdapter.IsConfigured() {
+			rancherActive = true
+			rancherURL = cfg.RancherAdapter.SanitizedServerURL()
+		}
+		cfg.ProviderRegistry = providers.NewRegistry(providers.Config{
+			HubVersion:        Version,
+			LLMConfigured:     llmActive,
+			LLMProviderName:   llmProv,
+			LLMModel:          llmModel,
+			RancherConfigured: rancherActive,
+			RancherServerURL:  rancherURL,
+			OIDCProviders:     oidcNames,
+			SPIFFEConfigured:  spiffeActive,
+			SPIFFETrustDomain: spiffeDomain,
+			DevOIDCEnabled:    devOIDC,
+			GitHubTokenSet:    cfg.GitBridge != nil && cfg.GitBridge.HasGitHubToken(),
+			GitLabTokenSet:    cfg.GitBridge != nil && cfg.GitBridge.HasGitLabToken(),
+		})
 	}
 	allowed := make(map[string]struct{})
 	for _, o := range cfg.CORSAllowedOrigins {
@@ -113,6 +158,14 @@ func (s *Server) registerRoutes() {
 
 	// Human Control Plane Read & Write API (/api/v1) — RoleAgent is explicitly rejected on all human endpoints
 	s.mux.Handle("GET /api/v1/overview", s.requireRole(rolesHumanAll, s.handleOverview))
+	s.mux.Handle("GET /api/v1/providers", s.requireRole(rolesHumanAll, s.handleGetProviders))
+
+	s.mux.Handle("GET /api/v1/tenants", s.requireRole(rolesHumanAll, s.handleListTenants))
+	s.mux.Handle("POST /api/v1/tenants", s.requireRole(rolesAdminOnly, s.handleCreateTenant))
+	s.mux.Handle("DELETE /api/v1/tenants/{id}", s.requireRole(rolesAdminOnly, s.handleDeleteTenant))
+
+	s.mux.Handle("GET /api/v1/rancher/clusters", s.requireRole(rolesAdminOnly, s.handleListRancherClusters))
+	s.mux.Handle("POST /api/v1/rancher/sync", s.requireRole(rolesAdminOnly, s.handleSyncRancherClusters))
 
 	s.mux.Handle("GET /api/v1/clusters", s.requireRole(rolesHumanAll, s.handleListClusters))
 	s.mux.Handle("POST /api/v1/clusters", s.requireRole(rolesHumanWrite, s.handleImportCluster))
@@ -135,12 +188,15 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/v1/signals", s.requireRole(rolesSignal, s.handleIngestSignal))
 	s.mux.Handle("POST /api/v1/signals/alertmanager", s.requireRole(rolesSignal, s.handleIngestAlertmanager))
 	s.mux.Handle("POST /api/v1/signals/otel", s.requireRole(rolesSignal, s.handleIngestOTel))
+	s.mux.Handle("POST /api/v1/signals/datadog", s.requireRole(rolesSignal, s.handleIngestDatadog))
+	s.mux.Handle("POST /api/v1/signals/cloudwatch", s.requireRole(rolesSignal, s.handleIngestCloudWatch))
 
 	s.mux.Handle("GET /api/v1/incidents", s.requireRole(rolesHumanAll, s.handleListIncidents))
 	s.mux.Handle("GET /api/v1/incidents/{id}", s.requireRole(rolesHumanAll, s.handleGetIncident))
 	s.mux.Handle("POST /api/v1/incidents/{id}/investigate", s.requireRole(rolesHumanWrite, s.handleInvestigateIncident))
 
 	s.mux.Handle("GET /api/v1/proposals", s.requireRole(rolesHumanAll, s.handleListProposals))
+	s.mux.Handle("POST /api/v1/proposals/cross-cluster", s.requireRole(rolesHumanWrite, s.handleCrossClusterProposal))
 	s.mux.Handle("GET /api/v1/proposals/{id}", s.requireRole(rolesHumanAll, s.handleGetProposal))
 	s.mux.Handle("POST /api/v1/proposals/{id}/approve", s.requireRole(rolesHumanWrite, s.handleApproveProposal))
 	s.mux.Handle("POST /api/v1/proposals/{id}/reject", s.requireRole(rolesHumanWrite, s.handleRejectProposal))
@@ -209,6 +265,11 @@ func (s *Server) requireRole(allowed []auth.Role, next http.HandlerFunc) http.Ha
 }
 
 func (s *Server) appendAudit(ctx context.Context, ev *domain.AuditEvent) {
+	if strings.TrimSpace(ev.TenantID) == "" && strings.TrimSpace(ev.ClusterID) != "" {
+		if cls, err := s.cfg.Store.GetCluster(ctx, ev.ClusterID); err == nil && cls != nil && strings.TrimSpace(cls.TenantID) != "" {
+			ev.TenantID = cls.TenantID
+		}
+	}
 	if err := s.cfg.Store.AppendAuditEvent(ctx, ev); err != nil {
 		log.Printf("opencube-hub: failed to append audit event %q: %v", ev.EventType, err)
 	}
@@ -228,12 +289,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 type LoginRequest struct {
-	Email string    `json:"email"`
-	Name  string    `json:"name"`
-	Role  auth.Role `json:"role"`
+	Email    string    `json:"email"`
+	Name     string    `json:"name"`
+	Role     auth.Role `json:"role"`
+	TenantID string    `json:"tenant_id,omitempty"`
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.Auth.DevOIDCEnabled() {
+		writeError(w, http.StatusForbidden, "local dev OIDC issuer is disabled; authenticate against configured corporate OIDC IdP")
+		return
+	}
 	var req LoginRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -251,16 +317,33 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if role == "" {
 		role = auth.RoleOperator
 	}
-	tok, err := s.cfg.Auth.IssueUserToken(email, email, name, role, 12*time.Hour)
+	tenantID := strings.ToLower(strings.TrimSpace(req.TenantID))
+	if tenantID == "" {
+		tenantID = domain.DefaultTenantID
+	}
+	if err := domain.ValidateDNS1123Label(tenantID); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid tenant_id: %v", err))
+		return
+	}
+	if _, err := s.cfg.Store.GetTenant(r.Context(), tenantID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("tenant %q not found", tenantID))
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tok, err := s.cfg.Auth.IssueUserTokenWithTenant(email, email, name, role, tenantID, 12*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  tenantID,
 		ActorID:   email,
 		ActorType: string(role),
 		EventType: "auth.login",
-		Evidence:  fmt.Sprintf("Dev OIDC token issued for %s (role=%s)", email, role),
+		Evidence:  fmt.Sprintf("Dev OIDC token issued for %s (role=%s, tenant=%s)", email, role, tenantID),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      tok,
@@ -268,6 +351,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"actor_id":   email,
 		"name":       name,
 		"role":       role,
+		"tenant_id":  tenantID,
 	})
 }
 
@@ -277,7 +361,13 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	ov, err := s.cfg.Store.ComputeOverview(r.Context(), s.cfg.HubMode, Version)
+	p, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(p, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	ov, err := s.cfg.Store.ComputeOverviewForTenant(r.Context(), s.cfg.HubMode, Version, tenantFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -286,6 +376,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 type ImportClusterRequest struct {
+	TenantID        string                 `json:"tenant_id,omitempty"`
 	Name            string                 `json:"name"`
 	Distribution    string                 `json:"distribution"`
 	Environment     string                 `json:"environment"`
@@ -305,6 +396,7 @@ type ImportClusterRequest struct {
 	ArgoApplication string                 `json:"argo_application"`
 	ArgoProject     string                 `json:"argo_project"`
 	ArgoUIURL       string                 `json:"argo_ui_url"`
+	DeliveryEngine  string                 `json:"delivery_engine,omitempty"`
 }
 
 type ImportClusterResponse struct {
@@ -315,10 +407,24 @@ type ImportClusterResponse struct {
 	ArgoManifestYAML  string                  `json:"argo_manifest_yaml"`
 }
 
-func (s *Server) onboardClusterAndBindings(ctx context.Context, cls *domain.Cluster, req ImportClusterRequest) (*domain.Cluster, *domain.GuardrailPolicy, string, *domain.GitBinding, *domain.ArgoBinding, int, string) {
+func (s *Server) onboardClusterAndBindings(ctx context.Context, princ *auth.Principal, cls *domain.Cluster, req ImportClusterRequest) (*domain.Cluster, *domain.GuardrailPolicy, string, *domain.GitBinding, *domain.ArgoBinding, int, string) {
 	if strings.TrimSpace(req.LocalRepoPath) != "" {
 		return nil, nil, "", nil, nil, http.StatusBadRequest, "client-supplied local_repo_path is disallowed; local repositories are strictly managed under the Hub repos directory"
 	}
+
+	targetTenantID, tStatus, tErr := s.resolveWriteTenantID(princ, req.TenantID)
+	if tStatus != 0 {
+		return nil, nil, "", nil, nil, tStatus, tErr
+	}
+	tenant, err := s.cfg.Store.GetTenant(ctx, targetTenantID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil, "", nil, nil, http.StatusNotFound, fmt.Sprintf("tenant %q not found", targetTenantID)
+		}
+		return nil, nil, "", nil, nil, http.StatusInternalServerError, err.Error()
+	}
+	cls.TenantID = tenant.ID
+
 	if err := cls.Validate(); err != nil {
 		return nil, nil, "", nil, nil, http.StatusBadRequest, err.Error()
 	}
@@ -335,6 +441,19 @@ func (s *Server) onboardClusterAndBindings(ctx context.Context, cls *domain.Clus
 	if repoURL == "" && provider == domain.GitProviderLocal {
 		repoURL = fmt.Sprintf("https://git.opencube.local/gitops/%s", cls.Name)
 	}
+	policyRepoURL := strings.TrimSpace(req.PolicyRepoURL)
+	if topology == domain.GitTopologyHubOfHubs && policyRepoURL == "" && strings.TrimSpace(tenant.GlobalPolicyRepoURL) != "" {
+		policyRepoURL = strings.TrimSpace(tenant.GlobalPolicyRepoURL)
+	}
+	if err := tenant.ValidateRepoOrgBoundaryForProvider(repoURL, provider); err != nil {
+		return nil, nil, "", nil, nil, http.StatusForbidden, err.Error()
+	}
+	if policyRepoURL != "" {
+		if err := tenant.ValidateRepoOrgBoundaryForProvider(policyRepoURL, provider); err != nil {
+			return nil, nil, "", nil, nil, http.StatusForbidden, fmt.Sprintf("policy_repo_url: %v", err)
+		}
+	}
+
 	gb := &domain.GitBinding{
 		ClusterID:     cls.ID,
 		Provider:      provider,
@@ -342,7 +461,7 @@ func (s *Server) onboardClusterAndBindings(ctx context.Context, cls *domain.Clus
 		RepoURL:       repoURL,
 		BaseBranch:    firstNonEmpty(req.BaseBranch, "main"),
 		ManifestRoot:  firstNonEmpty(req.ManifestRoot, "workloads"),
-		PolicyRepoURL: strings.TrimSpace(req.PolicyRepoURL),
+		PolicyRepoURL: policyRepoURL,
 		AppIdentity:   fmt.Sprintf("opencube-git-bridge:%s", cls.Name),
 	}
 	if err := gb.Validate(); err != nil {
@@ -359,7 +478,20 @@ func (s *Server) onboardClusterAndBindings(ctx context.Context, cls *domain.Clus
 		gb.LocalPath = localDir
 	}
 
-	argoMode := firstNonEmpty(req.ArgoMode, "byo")
+	deliveryEngine := strings.ToLower(strings.TrimSpace(req.DeliveryEngine))
+	if deliveryEngine != "" && deliveryEngine != "argocd" {
+		if deliveryEngine == "fleet" {
+			return nil, nil, "", nil, nil, http.StatusBadRequest, "Rancher Fleet is not supported; OpenCube exclusively uses Argo CD for GitOps delivery"
+		}
+		return nil, nil, "", nil, nil, http.StatusBadRequest, fmt.Sprintf("unsupported delivery_engine %q: OpenCube exclusively uses Argo CD ('argocd') for GitOps delivery", req.DeliveryEngine)
+	}
+	argoMode := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.ArgoMode, "byo")))
+	if argoMode != "byo" && argoMode != "hub-managed" {
+		if argoMode == "fleet" {
+			return nil, nil, "", nil, nil, http.StatusBadRequest, "Rancher Fleet is not supported; OpenCube exclusively uses Argo CD for GitOps delivery"
+		}
+		return nil, nil, "", nil, nil, http.StatusBadRequest, fmt.Sprintf("unsupported argo_mode %q: only 'byo' and 'hub-managed' are permitted", req.ArgoMode)
+	}
 	appName := firstNonEmpty(req.ArgoApplication, cls.Name+"-workloads")
 	argoServerURL := strings.TrimSpace(req.ArgoServerURL)
 	argoUI := strings.TrimSpace(req.ArgoUIURL)
@@ -388,10 +520,14 @@ func (s *Server) onboardClusterAndBindings(ctx context.Context, cls *domain.Clus
 	}
 
 	defPol := guardrails.DefaultClusterPolicy(cls.ID, cls.Name)
+	defPol.TenantID = tenant.ID
 
 	if err := s.cfg.Store.ImportClusterTx(ctx, s.cfg.HubMode == domain.HubModeSingle, cls, gb, ab, defPol); err != nil {
 		if errors.Is(err, store.ErrSingleClusterLimit) {
 			return nil, nil, "", nil, nil, http.StatusConflict, "hub is running in single-cluster mode and already manages a cluster; switch --hub-mode=multi to register additional spokes"
+		}
+		if errors.Is(err, store.ErrTenantClusterQuota) {
+			return nil, nil, "", nil, nil, http.StatusConflict, err.Error()
 		}
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return nil, nil, "", nil, nil, http.StatusConflict, fmt.Sprintf("create cluster: %v", err)
@@ -439,20 +575,21 @@ func (s *Server) handleImportCluster(w http.ResponseWriter, r *http.Request) {
 		Status:         "pending-agent",
 	}
 
-	fullCls, defPol, agentToken, gb, ab, errStatus, errMsg := s.onboardClusterAndBindings(r.Context(), cls, req)
+	fullCls, defPol, agentToken, gb, ab, errStatus, errMsg := s.onboardClusterAndBindings(r.Context(), p, cls, req)
 	if errStatus != 0 {
 		writeError(w, errStatus, errMsg)
 		return
 	}
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:       fullCls.TenantID,
 		ActorID:        p.ActorID,
 		ActorType:      string(p.Role),
 		EventType:      "cluster.imported",
 		ClusterID:      fullCls.ID,
 		PolicyID:       defPol.ID,
 		Effect:         domain.PolicyEffectPropose,
-		Evidence:       fmt.Sprintf("Imported existing %s cluster %q (topology=%s, argo=%s) with default propose-only Guardrails", fullCls.Distribution, fullCls.Name, gb.Topology, ab.Mode),
+		Evidence:       fmt.Sprintf("Imported existing %s cluster %q (tenant=%s, topology=%s, argo=%s) with default propose-only Guardrails", fullCls.Distribution, fullCls.Name, fullCls.TenantID, gb.Topology, ab.Mode),
 		GitRef:         gb.RepoURL + "@" + gb.BaseBranch,
 		ArgoSyncResult: fmt.Sprintf("%s/%s", ab.SyncStatus, ab.HealthStatus),
 	})
@@ -462,12 +599,13 @@ func (s *Server) handleImportCluster(w http.ResponseWriter, r *http.Request) {
 		Cluster:           fullCls,
 		DefaultPolicy:     defPol,
 		AgentToken:        agentToken,
-		AgentManifestYAML: RenderLeastPrivilegeAgentManifest(fullCls, hubURL, agentToken),
+		AgentManifestYAML: RenderLeastPrivilegeAgentManifest(fullCls, hubURL, agentToken, s.cfg.AgentImage),
 		ArgoManifestYAML:  argocd.RenderOnboardingManifests(fullCls, gb, ab),
 	})
 }
 
 type ProvisionClusterRequest struct {
+	TenantID          string                 `json:"tenant_id,omitempty"`
 	Name              string                 `json:"name"`
 	Environment       string                 `json:"environment"`
 	InfraProvider     capi.InfraProvider     `json:"infra_provider"`
@@ -493,6 +631,7 @@ type ProvisionClusterRequest struct {
 	ArgoApplication   string                 `json:"argo_application,omitempty"`
 	ArgoProject       string                 `json:"argo_project,omitempty"`
 	ArgoUIURL         string                 `json:"argo_ui_url,omitempty"`
+	DeliveryEngine    string                 `json:"delivery_engine,omitempty"`
 }
 
 type ProvisionClusterResponse struct {
@@ -565,6 +704,7 @@ func (s *Server) handleProvisionCAPICluster(w http.ResponseWriter, r *http.Reque
 	}
 
 	importReq := ImportClusterRequest{
+		TenantID:        req.TenantID,
 		Name:            spec.ClusterName,
 		Distribution:    "rke2",
 		Environment:     cls.Environment,
@@ -583,22 +723,24 @@ func (s *Server) handleProvisionCAPICluster(w http.ResponseWriter, r *http.Reque
 		ArgoApplication: req.ArgoApplication,
 		ArgoProject:     req.ArgoProject,
 		ArgoUIURL:       req.ArgoUIURL,
+		DeliveryEngine:  req.DeliveryEngine,
 	}
 
-	fullCls, defPol, agentToken, gb, ab, errStatus, errMsg := s.onboardClusterAndBindings(r.Context(), cls, importReq)
+	fullCls, defPol, agentToken, gb, ab, errStatus, errMsg := s.onboardClusterAndBindings(r.Context(), p, cls, importReq)
 	if errStatus != 0 {
 		writeError(w, errStatus, errMsg)
 		return
 	}
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:       fullCls.TenantID,
 		ActorID:        p.ActorID,
 		ActorType:      string(p.Role),
 		EventType:      "cluster.capi_provisioned",
 		ClusterID:      fullCls.ID,
 		PolicyID:       defPol.ID,
 		Effect:         domain.PolicyEffectPropose,
-		Evidence:       fmt.Sprintf("Provisioned CAPI RKE2 cluster %q (class=%s, infra=%s, k8s=%s, cp=%d, workers=%d) with default propose-only Guardrails", fullCls.Name, spec.ClusterClassName, spec.InfraProvider, spec.KubernetesVersion, spec.ControlPlaneNodes, spec.WorkerNodes),
+		Evidence:       fmt.Sprintf("Provisioned CAPI RKE2 cluster %q (tenant=%s, class=%s, infra=%s, k8s=%s, cp=%d, workers=%d) with default propose-only Guardrails", fullCls.Name, fullCls.TenantID, spec.ClusterClassName, spec.InfraProvider, spec.KubernetesVersion, spec.ControlPlaneNodes, spec.WorkerNodes),
 		GitRef:         gb.RepoURL + "@" + gb.BaseBranch,
 		ArgoSyncResult: fmt.Sprintf("%s/%s", ab.SyncStatus, ab.HealthStatus),
 	})
@@ -609,12 +751,13 @@ func (s *Server) handleProvisionCAPICluster(w http.ResponseWriter, r *http.Reque
 		DefaultPolicy:     defPol,
 		AgentToken:        agentToken,
 		CAPIManifestYAML:  capiYAML,
-		AgentManifestYAML: RenderLeastPrivilegeAgentManifest(fullCls, hubURL, agentToken),
+		AgentManifestYAML: RenderLeastPrivilegeAgentManifest(fullCls, hubURL, agentToken, s.cfg.AgentImage),
 		ArgoManifestYAML:  argocd.RenderOnboardingManifests(fullCls, gb, ab),
 	})
 }
 
 func (s *Server) handleClusterCAPIManifest(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	cls, err := s.cfg.Store.GetCluster(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -622,6 +765,10 @@ func (s *Server) handleClusterCAPIManifest(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	if cls.OnboardingPath != "capi" {
@@ -652,7 +799,13 @@ func (s *Server) handleClusterCAPIManifest(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
-	list, err := s.cfg.Store.ListClusters(r.Context())
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	list, err := s.cfg.Store.ListClustersByTenant(r.Context(), tenantFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -664,6 +817,7 @@ func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetCluster(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	cls, err := s.cfg.Store.GetCluster(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -671,6 +825,10 @@ func (s *Server) handleGetCluster(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, cls)
@@ -688,6 +846,10 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.verifyClusterTenantAccess(p, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err := s.cfg.Store.DeleteCluster(r.Context(), cls.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "cluster not found")
@@ -697,6 +859,7 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  cls.TenantID,
 		ActorID:   p.ActorID,
 		ActorType: string(p.Role),
 		EventType: "cluster.removed",
@@ -717,12 +880,17 @@ func (s *Server) handleClusterAgentManifest(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.verifyClusterTenantAccess(p, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	tok, err := s.cfg.Auth.IssueClusterAgentToken(cls.ID, 30*24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  cls.TenantID,
 		ActorID:   p.ActorID,
 		ActorType: string(p.Role),
 		EventType: "agent.token_minted",
@@ -730,7 +898,7 @@ func (s *Server) handleClusterAgentManifest(w http.ResponseWriter, r *http.Reque
 		Evidence:  fmt.Sprintf("Minted scoped agent enrollment token & manifest for cluster %q (%s)", cls.Name, cls.ID),
 	})
 	hubURL := firstNonEmpty(s.cfg.PublicHubURL, "http://opencube-hub.opencube-system.svc:8080")
-	manifest := RenderLeastPrivilegeAgentManifest(cls, hubURL, tok)
+	manifest := RenderLeastPrivilegeAgentManifest(cls, hubURL, tok, s.cfg.AgentImage)
 	if r.URL.Query().Get("format") == "yaml" {
 		w.Header().Set("Content-Type", "application/yaml")
 		_, _ = w.Write([]byte(manifest))
@@ -745,6 +913,7 @@ func (s *Server) handleClusterAgentManifest(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleClusterArgoManifest(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	cls, err := s.cfg.Store.GetCluster(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -752,6 +921,10 @@ func (s *Server) handleClusterArgoManifest(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	if cls.GitBinding == nil || cls.ArgoBinding == nil {
@@ -777,8 +950,18 @@ func (s *Server) resolveOptionalClusterFilter(ctx context.Context, raw string) s
 }
 
 func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), r.URL.Query().Get("cluster_id"))
-	list, err := s.cfg.Store.ListPolicies(r.Context(), clusterFilter)
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, r.URL.Query().Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListPoliciesByTenant(r.Context(), tenantFilter, clusterFilter, true)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -796,6 +979,7 @@ func (s *Server) handleUpsertPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
+	var boundCluster *domain.Cluster
 	if cid := strings.TrimSpace(pol.ClusterID); cid != "" {
 		cls, err := s.cfg.Store.GetCluster(r.Context(), cid)
 		if err != nil {
@@ -806,29 +990,68 @@ func (s *Server) handleUpsertPolicy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		pol.ClusterID = cls.ID
+		boundCluster = cls
 	}
-	if err := pol.ValidateV2(); err != nil {
+
+	reqTenant := strings.TrimSpace(pol.TenantID)
+	if reqTenant == "" && boundCluster != nil {
+		reqTenant = boundCluster.TenantID
+	}
+	targetTenant, tStatus, tErr := s.resolveWriteTenantID(princ, reqTenant)
+	if tStatus != 0 {
+		writeError(w, tStatus, tErr)
+		return
+	}
+	if boundCluster != nil && firstNonEmpty(boundCluster.TenantID, domain.DefaultTenantID) != targetTenant {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("policy tenant_id %q does not match cluster %q tenant %q", targetTenant, boundCluster.ID, boundCluster.TenantID))
+		return
+	}
+	if _, err := s.cfg.Store.GetTenant(r.Context(), targetTenant); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("tenant %q not found", targetTenant))
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	pol.TenantID = targetTenant
+
+	if err := pol.ValidateV3(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.cfg.Store.UpsertPolicy(r.Context(), &pol); err != nil {
+	if princ.Role != auth.RoleAdmin && pol.Scope == domain.PolicyScopeGlobal && pol.TenantID == domain.DefaultTenantID {
+		writeError(w, http.StatusForbidden, "only platform admins may create or modify platform-global policies in the default tenant")
+		return
+	}
+	if err := s.cfg.Store.UpsertPolicyChecked(r.Context(), &pol, principalTenant(princ), princ.Role == auth.RoleAdmin); err != nil {
+		if errors.Is(err, store.ErrPolicyOwnershipConflict) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  pol.TenantID,
 		ActorID:   princ.ActorID,
 		ActorType: string(princ.Role),
 		EventType: "policy.applied",
 		ClusterID: pol.ClusterID,
 		PolicyID:  pol.ID,
 		Effect:    pol.Effect,
-		Evidence:  fmt.Sprintf("Applied GuardrailPolicy %q (scope=%s, effect=%s, priority=%d)", pol.Name, pol.Scope, pol.Effect, pol.Priority),
+		Evidence:  fmt.Sprintf("Applied GuardrailPolicy %q (tenant=%s, scope=%s, effect=%s, priority=%d)", pol.Name, pol.TenantID, pol.Scope, pol.Effect, pol.Priority),
 	})
 	writeJSON(w, http.StatusCreated, pol)
 }
 
 func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	pol, err := s.cfg.Store.GetPolicy(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -836,6 +1059,11 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	polTenant := firstNonEmpty(pol.TenantID, domain.DefaultTenantID)
+	if princ.Role != auth.RoleAdmin && polTenant != principalTenant(princ) && !(polTenant == domain.DefaultTenantID && pol.Scope == domain.PolicyScopeGlobal) {
+		writeError(w, http.StatusForbidden, fmt.Sprintf("tenant scope violation: policy %q belongs to tenant %q", pol.ID, polTenant))
 		return
 	}
 	writeJSON(w, http.StatusOK, pol)
@@ -853,6 +1081,17 @@ func (s *Server) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	polTenant := firstNonEmpty(pol.TenantID, domain.DefaultTenantID)
+	if princ.Role != auth.RoleAdmin {
+		if polTenant != principalTenant(princ) {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("tenant scope violation: cannot delete policy %q owned by tenant %q", pol.ID, polTenant))
+			return
+		}
+		if pol.Scope == domain.PolicyScopeGlobal && polTenant == domain.DefaultTenantID {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("only platform admins may delete platform-global policy %q", pol.ID))
+			return
+		}
+	}
 	if err := s.cfg.Store.DeletePolicy(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "policy not found")
@@ -862,6 +1101,7 @@ func (s *Server) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  polTenant,
 		ActorID:   princ.ActorID,
 		ActorType: string(princ.Role),
 		EventType: "policy.deleted",
@@ -873,7 +1113,13 @@ func (s *Server) handleDeletePolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
-	list, err := s.cfg.Store.ListAgentStatuses(r.Context())
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	list, err := s.cfg.Store.ListAgentStatusesByTenant(r.Context(), tenantFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -912,6 +1158,11 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hb.ClusterID = cls.ID
+	if princ.AuthMethod == "spiffe" {
+		hb.SPIFFEID = princ.ActorID
+	} else {
+		hb.SPIFFEID = ""
+	}
 	if hb.AgentID == "" {
 		hb.AgentID = "agent-" + cls.ID
 	}
@@ -945,6 +1196,9 @@ func (s *Server) resolveAndAuthorizeCluster(ctx context.Context, princ *auth.Pri
 		return nil, http.StatusInternalServerError, err.Error()
 	}
 	if err := auth.VerifyClusterScope(princ, cls.ID); err != nil {
+		return nil, http.StatusForbidden, err.Error()
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
 		return nil, http.StatusForbidden, err.Error()
 	}
 	return cls, 0, ""
@@ -1164,7 +1418,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		}, http.StatusCreated, ""
 	}
 
-	policies, err := s.cfg.Store.ListPolicies(ctx, cls.ID)
+	policies, err := s.cfg.Store.ListPoliciesForCluster(ctx, cls.TenantID, cls.ID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err.Error()
 	}
@@ -1201,6 +1455,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		argoUI = cls.ArgoBinding.ArgoUIURL
 	}
 	proposal := &domain.Proposal{
+		TenantID:          firstNonEmpty(cls.TenantID, domain.DefaultTenantID),
 		ClusterID:         cls.ID,
 		IncidentID:        inc.ID,
 		SignalID:          sig.ID,
@@ -1234,6 +1489,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			return nil, http.StatusInternalServerError, err.Error()
 		}
 		s.appendAudit(ctx, &domain.AuditEvent{
+			TenantID:   proposal.TenantID,
 			ActorID:    sig.ActorID,
 			ActorType:  string(princ.Role),
 			EventType:  "guardrails.evaluated",
@@ -1281,6 +1537,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			proposal.ArgoSyncResult = "Git Bridge PR error: " + err.Error()
 			_ = s.cfg.Store.UpdateProposal(ctx, proposal)
 			s.appendAudit(ctx, &domain.AuditEvent{
+				TenantID:   proposal.TenantID,
 				ActorID:    sig.ActorID,
 				ActorType:  string(princ.Role),
 				EventType:  "proposal.pr_failed",
@@ -1312,6 +1569,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			inc.ProposalID = proposal.ID
 			inc.Status = "proposed"
 			s.appendAudit(ctx, &domain.AuditEvent{
+				TenantID:   proposal.TenantID,
 				ActorID:    approvedBy,
 				ActorType:  "guardrails",
 				EventType:  "proposal.merge_failed",
@@ -1359,6 +1617,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 			baseBranch = cls.GitBinding.BaseBranch
 		}
 		s.appendAudit(ctx, &domain.AuditEvent{
+			TenantID:       proposal.TenantID,
 			ActorID:        approvedBy,
 			ActorType:      "guardrails",
 			EventType:      "proposal.auto_git_applied",
@@ -1406,6 +1665,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 		proposal.ArgoSyncResult = "Git Bridge PR error: " + err.Error()
 		_ = s.cfg.Store.UpdateProposal(ctx, proposal)
 		s.appendAudit(ctx, &domain.AuditEvent{
+			TenantID:   proposal.TenantID,
 			ActorID:    sig.ActorID,
 			ActorType:  string(princ.Role),
 			EventType:  "proposal.pr_failed",
@@ -1429,6 +1689,7 @@ func (s *Server) processIngestedSignal(ctx context.Context, princ *auth.Principa
 	inc.Status = "proposed"
 
 	s.appendAudit(ctx, &domain.AuditEvent{
+		TenantID:       proposal.TenantID,
 		ActorID:        sig.ActorID,
 		ActorType:      string(princ.Role),
 		EventType:      "proposal.pr_opened",
@@ -1733,8 +1994,18 @@ func (s *Server) handleIngestOTel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), r.URL.Query().Get("cluster_id"))
-	list, err := s.cfg.Store.ListSignals(r.Context(), clusterFilter)
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, r.URL.Query().Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListSignalsByTenant(r.Context(), tenantFilter, clusterFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1746,8 +2017,18 @@ func (s *Server) handleListSignals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), r.URL.Query().Get("cluster_id"))
-	list, err := s.cfg.Store.ListIncidents(r.Context(), clusterFilter)
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, r.URL.Query().Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListIncidentsByTenant(r.Context(), tenantFilter, clusterFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1759,6 +2040,7 @@ func (s *Server) handleListIncidents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	inc, err := s.cfg.Store.GetIncident(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1766,6 +2048,19 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cls, cerr := s.cfg.Store.GetCluster(r.Context(), inc.ClusterID)
+	if cerr != nil {
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, cerr.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, inc)
@@ -1782,7 +2077,19 @@ func (s *Server) handleInvestigateIncident(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cls, _ := s.cfg.Store.GetCluster(r.Context(), inc.ClusterID)
+	cls, cerr := s.cfg.Store.GetCluster(r.Context(), inc.ClusterID)
+	if cerr != nil {
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "incident cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, cerr.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	sigs, _ := s.cfg.Store.ListSignalsForWorkload(r.Context(), inc.ClusterID, inc.Namespace, inc.ResourceName, 20)
 
 	rca, err := s.cfg.Investigator.Investigate(r.Context(), llm.InvestigationInput{
@@ -1811,7 +2118,12 @@ func (s *Server) handleInvestigateIncident(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	var incTenant string
+	if cls != nil {
+		incTenant = cls.TenantID
+	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:   incTenant,
 		ActorID:    princ.ActorID,
 		ActorType:  string(princ.Role),
 		EventType:  "incident.investigated",
@@ -1824,8 +2136,18 @@ func (s *Server) handleInvestigateIncident(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleListSidecars(w http.ResponseWriter, r *http.Request) {
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), r.URL.Query().Get("cluster_id"))
-	list, err := s.cfg.Store.ListSidecarBindings(r.Context(), clusterFilter)
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, r.URL.Query().Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListSidecarBindingsByTenant(r.Context(), tenantFilter, clusterFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1852,6 +2174,10 @@ func (s *Server) handleEnableSidecar(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	sb.ClusterID = cls.ID
 	sb.Enabled = true
 	if err := sb.Validate(); err != nil {
@@ -1874,6 +2200,7 @@ func (s *Server) handleEnableSidecar(w http.ResponseWriter, r *http.Request) {
 	sb.ManifestYAML = crdYAML
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  cls.TenantID,
 		ActorID:   princ.ActorID,
 		ActorType: string(princ.Role),
 		EventType: "sidecar.enabled",
@@ -1884,6 +2211,7 @@ func (s *Server) handleEnableSidecar(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSidecarManifest(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	sb, err := s.cfg.Store.GetSidecarBinding(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1891,6 +2219,19 @@ func (s *Server) handleSidecarManifest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cls, cerr := s.cfg.Store.GetCluster(r.Context(), sb.ClusterID)
+	if cerr != nil {
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sidecar cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, cerr.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	crdYAML, err := sidecar.RenderSidecarInjectCRD(sb)
@@ -1913,6 +2254,29 @@ func (s *Server) handleSidecarManifest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDisableSidecar(w http.ResponseWriter, r *http.Request) {
 	princ, _ := auth.PrincipalFromContext(r.Context())
 	id := r.PathValue("id")
+	existing, err := s.cfg.Store.GetSidecarBinding(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sidecar binding not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cls, cerr := s.cfg.Store.GetCluster(r.Context(), existing.ClusterID)
+	if cerr != nil {
+		if errors.Is(cerr, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sidecar cluster not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, cerr.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	clsTenant := cls.TenantID
 	sb, err := s.cfg.Store.DisableSidecarBinding(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1923,6 +2287,7 @@ func (s *Server) handleDisableSidecar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  clsTenant,
 		ActorID:   princ.ActorID,
 		ActorType: string(princ.Role),
 		EventType: "sidecar.disabled",
@@ -1971,6 +2336,7 @@ func (s *Server) handleMutateSidecarWebhook(w http.ResponseWriter, r *http.Reque
 	}
 	if resp.Response.Patch != "" {
 		s.appendAudit(r.Context(), &domain.AuditEvent{
+			TenantID:  cls.TenantID,
 			ActorID:   princ.ActorID,
 			ActorType: string(princ.Role),
 			EventType: "sidecar.pod_mutated",
@@ -2084,6 +2450,7 @@ func (s *Server) handleIngestSidecarObservation(w http.ResponseWriter, r *http.R
 	}
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:  cls.TenantID,
 		ActorID:   chainedActorID,
 		ActorType: string(princ.Role),
 		EventType: "sidecar.observation_forwarded",
@@ -2137,8 +2504,18 @@ func mapRecommendedActionToSignalType(action string) string {
 }
 
 func (s *Server) handleListProposals(w http.ResponseWriter, r *http.Request) {
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), r.URL.Query().Get("cluster_id"))
-	list, err := s.cfg.Store.ListProposals(r.Context(), clusterFilter, r.URL.Query().Get("status"))
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, r.URL.Query().Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListProposalsByTenant(r.Context(), tenantFilter, clusterFilter, r.URL.Query().Get("status"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2150,6 +2527,7 @@ func (s *Server) handleListProposals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetProposal(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
 	prop, err := s.cfg.Store.GetProposal(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -2159,12 +2537,63 @@ func (s *Server) handleGetProposal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.verifyProposalTenantAccess(princ, prop); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, prop)
 }
 
 func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	princ, _ := auth.PrincipalFromContext(r.Context())
 	id := r.PathValue("id")
+
+	existing, err := s.cfg.Store.GetProposal(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "proposal not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.verifyProposalTenantAccess(princ, existing); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	// Server-side canary gate for coordinated cross-cluster rollouts: followers cannot
+	// be approved/merged until the sibling canary proposal has reached synced (or approved
+	// when no live Argo CD server is attached to the canary cluster).
+	if existing.CoordinationID != "" && !existing.IsCanary {
+		siblings, serr := s.cfg.Store.ListProposalsByCoordinationID(r.Context(), existing.CoordinationID)
+		if serr != nil {
+			writeError(w, http.StatusInternalServerError, serr.Error())
+			return
+		}
+		var canary *domain.Proposal
+		for i := range siblings {
+			if siblings[i].IsCanary {
+				canary = &siblings[i]
+				break
+			}
+		}
+		if canary == nil {
+			writeError(w, http.StatusConflict, fmt.Sprintf("canary gate: no canary proposal found for coordination %q", existing.CoordinationID))
+			return
+		}
+		canaryReady := canary.Status == domain.ProposalStatusSynced
+		if !canaryReady && canary.Status == domain.ProposalStatusApproved {
+			canaryCls, cerr := s.cfg.Store.GetCluster(r.Context(), canary.ClusterID)
+			if cerr == nil && canaryCls != nil && (canaryCls.ArgoBinding == nil || strings.TrimSpace(canaryCls.ArgoBinding.ServerURL) == "") {
+				canaryReady = true
+			}
+		}
+		if !canaryReady {
+			writeError(w, http.StatusConflict, fmt.Sprintf("canary gate: follower proposal %s cannot be merged until canary proposal %s (cluster %s) reaches 'synced' (current status: %s)", existing.ID, canary.ID, canary.ClusterID, canary.Status))
+			return
+		}
+	}
 
 	prop, claimedForMerge, err := s.cfg.Store.RecordApprovalAndMaybeClaimMerge(r.Context(), id, princ.ActorID)
 	if err != nil {
@@ -2188,6 +2617,7 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 
 	if !claimedForMerge {
 		s.appendAudit(r.Context(), &domain.AuditEvent{
+			TenantID:   prop.TenantID,
 			ActorID:    princ.ActorID,
 			ActorType:  string(princ.Role),
 			EventType:  "proposal.approval_recorded",
@@ -2226,6 +2656,7 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		_ = s.cfg.Store.RevertProposalMergeClaim(r.Context(), prop.ID, previousApprovals)
 		s.appendAudit(r.Context(), &domain.AuditEvent{
+			TenantID:   prop.TenantID,
 			ActorID:    princ.ActorID,
 			ActorType:  string(princ.Role),
 			EventType:  "proposal.merge_failed",
@@ -2276,6 +2707,7 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 		evidence += " and verified Synced via Argo CD"
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:       prop.TenantID,
 		ActorID:        princ.ActorID,
 		ActorType:      string(princ.Role),
 		EventType:      eventType,
@@ -2303,6 +2735,10 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.verifyProposalTenantAccess(princ, prop); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if prop.Status != domain.ProposalStatusProposed {
 		writeError(w, http.StatusConflict, fmt.Sprintf("proposal is in state %q; only 'proposed' items can be rejected", prop.Status))
 		return
@@ -2322,6 +2758,7 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:       prop.TenantID,
 		ActorID:        princ.ActorID,
 		ActorType:      string(princ.Role),
 		EventType:      "proposal.rejected",
@@ -2337,7 +2774,13 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListGitBindings(w http.ResponseWriter, r *http.Request) {
-	list, err := s.cfg.Store.ListGitBindings(r.Context())
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	list, err := s.cfg.Store.ListGitBindingsByTenant(r.Context(), tenantFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2349,7 +2792,13 @@ func (s *Server) handleListGitBindings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListArgoBindings(w http.ResponseWriter, r *http.Request) {
-	list, err := s.cfg.Store.ListArgoBindings(r.Context())
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
+	list, err := s.cfg.Store.ListArgoBindingsByTenant(r.Context(), tenantFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2367,7 +2816,20 @@ func (s *Server) handleRefreshArgoBinding(w http.ResponseWriter, r *http.Request
 		return
 	}
 	clusterID := r.PathValue("cluster_id")
-	ab, err := s.cfg.Store.GetArgoBindingByCluster(r.Context(), clusterID)
+	cls, err := s.cfg.Store.GetCluster(r.Context(), clusterID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "argo binding not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.verifyClusterTenantAccess(princ, cls); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	ab, err := s.cfg.Store.GetArgoBindingByCluster(r.Context(), cls.ID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "argo binding not found")
@@ -2389,6 +2851,7 @@ func (s *Server) handleRefreshArgoBinding(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.appendAudit(r.Context(), &domain.AuditEvent{
+		TenantID:       cls.TenantID,
 		ActorID:        princ.ActorID,
 		ActorType:      string(princ.Role),
 		EventType:      "argo.refreshed",
@@ -2400,6 +2863,12 @@ func (s *Server) handleRefreshArgoBinding(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
+	princ, _ := auth.PrincipalFromContext(r.Context())
+	tenantFilter, errStatus, errMsg := s.resolveTenantScope(princ, r)
+	if errStatus != 0 {
+		writeError(w, errStatus, errMsg)
+		return
+	}
 	q := r.URL.Query()
 	var limit int
 	if rawLimit := q.Get("limit"); rawLimit != "" {
@@ -2419,8 +2888,12 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		beforeSeq = v
 	}
-	clusterFilter := s.resolveOptionalClusterFilter(r.Context(), q.Get("cluster_id"))
-	list, err := s.cfg.Store.ListAuditEvents(r.Context(), clusterFilter, q.Get("proposal_id"), limit, beforeSeq)
+	clusterFilter, cStatus, cErr := s.resolveClusterFilterForPrincipal(r.Context(), princ, q.Get("cluster_id"))
+	if cStatus != 0 {
+		writeError(w, cStatus, cErr)
+		return
+	}
+	list, err := s.cfg.Store.ListAuditEventsByTenant(r.Context(), tenantFilter, clusterFilter, q.Get("proposal_id"), limit, beforeSeq)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2434,7 +2907,11 @@ func (s *Server) handleListAuditEvents(w http.ResponseWriter, r *http.Request) {
 // RenderLeastPrivilegeAgentManifest renders the Cluster Agent manifest using structured YAML marshaling:
 // read-only RBAC on core/apps workloads, guardrailpolicies & sidecarinjects; write ONLY on opencube.io proposals;
 // ZERO Git credentials and ZERO LLM keys.
-func RenderLeastPrivilegeAgentManifest(cls *domain.Cluster, hubURL, scopedAgentToken string) string {
+func RenderLeastPrivilegeAgentManifest(cls *domain.Cluster, hubURL, scopedAgentToken string, agentImage ...string) string {
+	resolvedImage := fmt.Sprintf("ghcr.io/bugosvi/opencube-agent:%s", Version)
+	if len(agentImage) > 0 && strings.TrimSpace(agentImage[0]) != "" {
+		resolvedImage = strings.TrimSpace(agentImage[0])
+	}
 	nsDoc := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
@@ -2550,7 +3027,7 @@ func RenderLeastPrivilegeAgentManifest(cls *domain.Cluster, hubURL, scopedAgentT
 					"containers": []map[string]any{
 						{
 							"name":  "agent",
-							"image": fmt.Sprintf("ghcr.io/bugosvi/opencube-agent:%s", Version),
+							"image": resolvedImage,
 							"args": []string{
 								"--hub-url=" + hubURL,
 								"--cluster-id=" + cls.ID,

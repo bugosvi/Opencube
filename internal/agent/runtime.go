@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -29,6 +32,10 @@ type Config struct {
 	HubURL                string
 	ClusterID             string
 	AgentToken            string
+	SPIFFESVIDFile        string
+	SPIFFEEndpointSocket  string
+	SPIFFEAudience        string
+	TokenProvider         func(ctx context.Context) (string, error)
 	AgentID               string
 	Version               string
 	ServiceAccount        string
@@ -55,7 +62,10 @@ func NewRuntime(cfg Config) *Runtime {
 		cfg.PollInterval = 15 * time.Second
 	}
 	if cfg.Version == "" {
-		cfg.Version = "v0.2.0"
+		cfg.Version = "v0.3.0"
+	}
+	if cfg.SPIFFEAudience == "" {
+		cfg.SPIFFEAudience = "opencube-hub"
 	}
 	if cfg.AgentID == "" {
 		cfg.AgentID = "agent-" + cfg.ClusterID
@@ -349,7 +359,114 @@ func (rt *Runtime) getKube(ctx context.Context, apiPath string) ([]byte, error) 
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
+func (rt *Runtime) resolveBearerToken(ctx context.Context) (string, error) {
+	if rt.cfg.TokenProvider != nil {
+		tok, err := rt.cfg.TokenProvider(ctx)
+		if err != nil {
+			return "", fmt.Errorf("agent token provider: %w", err)
+		}
+		if tok = strings.TrimSpace(tok); tok != "" {
+			return tok, nil
+		}
+	}
+	if svidFile := strings.TrimSpace(rt.cfg.SPIFFESVIDFile); svidFile != "" {
+		raw, err := os.ReadFile(svidFile)
+		if err != nil {
+			return "", fmt.Errorf("read spiffe jwt-svid file %q: %w", svidFile, err)
+		}
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok, nil
+		}
+		return "", fmt.Errorf("spiffe jwt-svid file %q is empty", svidFile)
+	}
+	if sock := strings.TrimSpace(rt.cfg.SPIFFEEndpointSocket); sock != "" {
+		tok, err := fetchSPIFFEJWTSVIDFromSocket(ctx, sock, rt.cfg.SPIFFEAudience)
+		if err != nil {
+			return "", err
+		}
+		return tok, nil
+	}
+	if tok := strings.TrimSpace(rt.cfg.AgentToken); tok != "" {
+		return tok, nil
+	}
+	return "", errors.New("no agent credential configured (set --agent-token, --spiffe-svid-file, or SPIFFE_ENDPOINT_SOCKET)")
+}
+
+func fetchSPIFFEJWTSVIDFromSocket(ctx context.Context, rawSocket, audience string) (string, error) {
+	sockPath := strings.TrimPrefix(strings.TrimSpace(rawSocket), "unix://")
+	if sockPath == "" {
+		return "", errors.New("empty SPIFFE_ENDPOINT_SOCKET path")
+	}
+	fi, err := os.Stat(sockPath)
+	if err != nil {
+		return "", fmt.Errorf("stat SPIFFE endpoint %q: %w", sockPath, err)
+	}
+	// Support projected/rotated JWT-SVID files if a regular file path is provided.
+	if fi.Mode().IsRegular() {
+		raw, err := os.ReadFile(sockPath)
+		if err != nil {
+			return "", fmt.Errorf("read SPIFFE JWT-SVID %q: %w", sockPath, err)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", fmt.Errorf("SPIFFE JWT-SVID file %q is empty", sockPath)
+		}
+		return tok, nil
+	}
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	unixClient := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(dctx, "unix", sockPath)
+			},
+		},
+	}
+	endpoint := "http://spiffe-workload-api/jwt-svid?audience=" + url.QueryEscape(audience)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json, text/plain")
+	resp, err := unixClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch SPIFFE JWT-SVID from socket %q: %w", sockPath, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", fmt.Errorf("read SPIFFE JWT-SVID response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("SPIFFE socket %q returned HTTP %d: %s", sockPath, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			Token string `json:"token"`
+			SVID  string `json:"svid"`
+		}
+		if err := json.Unmarshal(body, &parsed); err == nil {
+			if tok := strings.TrimSpace(parsed.Token); tok != "" {
+				return tok, nil
+			}
+			if tok := strings.TrimSpace(parsed.SVID); tok != "" {
+				return tok, nil
+			}
+		}
+	}
+	if trimmed == "" {
+		return "", fmt.Errorf("empty JWT-SVID returned by SPIFFE socket %q", sockPath)
+	}
+	return trimmed, nil
+}
+
 func (rt *Runtime) postHub(ctx context.Context, apiPath string, payload any) error {
+	bearer, err := rt.resolveBearerToken(ctx)
+	if err != nil {
+		return err
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -359,7 +476,7 @@ func (rt *Runtime) postHub(ctx context.Context, apiPath string, payload any) err
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+rt.cfg.AgentToken)
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	resp, err := rt.hubClient.Do(req)
 	if err != nil {
 		return err

@@ -1,7 +1,9 @@
 export interface HubOverview {
   hub_mode: 'single' | 'multi';
   version: string;
+  total_tenants?: number;
   total_clusters: number;
+  rancher_clusters?: number;
   healthy_agents: number;
   synced_clusters: number;
   open_incidents: number;
@@ -13,9 +15,20 @@ export interface HubOverview {
   total_audit_events: number;
 }
 
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  global_policy_repo_url?: string;
+  allowed_git_orgs?: string[];
+  max_clusters: number;
+  created_at: string;
+}
+
 export interface AgentStatus {
   agent_id: string;
   cluster_id: string;
+  spiffe_id?: string;
   version: string;
   service_account: string;
   status: string;
@@ -30,6 +43,7 @@ export interface GitBinding {
   provider: 'github' | 'gitlab' | 'local';
   topology: 'repo-per-cluster' | 'mono-repo' | 'hub-of-hubs';
   repo_url: string;
+  policy_repo_url?: string;
   base_branch: string;
   manifest_root: string;
   app_identity: string;
@@ -61,11 +75,14 @@ export interface CAPIClusterSpec {
 
 export interface Cluster {
   id: string;
+  tenant_id?: string;
   name: string;
   distribution: string;
   environment: string;
   api_server_url?: string;
-  onboarding_path: 'import' | 'capi' | string;
+  onboarding_path: 'import' | 'capi' | 'rancher' | string;
+  rancher_cluster_id?: string;
+  rancher_ui_url?: string;
   monitoring_url?: string;
   prometheus_url?: string;
   status: string;
@@ -76,8 +93,17 @@ export interface Cluster {
   argo_binding?: ArgoBinding;
 }
 
+export interface CrossClusterConstraints {
+  enabled?: boolean;
+  max_clusters?: number;
+  canary_first?: boolean;
+  allow_cross_cluster_auto_git?: boolean;
+  required_quorum_reviewers?: number;
+}
+
 export interface GuardrailPolicy {
   id: string;
+  tenant_id?: string;
   name: string;
   description?: string;
   scope: 'global' | 'cluster' | 'namespace' | 'label-selector';
@@ -95,6 +121,7 @@ export interface GuardrailPolicy {
     allowlisted_runbooks?: string[];
     min_confidence?: number;
     require_signed_runbook?: boolean;
+    cross_cluster?: CrossClusterConstraints;
   };
   escalation?: string;
 }
@@ -143,6 +170,9 @@ export interface SidecarBinding {
 
 export interface Proposal {
   id: string;
+  tenant_id?: string;
+  coordination_id?: string;
+  is_canary?: boolean;
   cluster_id: string;
   incident_id: string;
   rule_id: string;
@@ -180,6 +210,7 @@ export interface Proposal {
 export interface AuditEvent {
   seq?: number;
   id: string;
+  tenant_id?: string;
   timestamp: string;
   actor_id: string;
   actor_type: string;
@@ -192,6 +223,34 @@ export interface AuditEvent {
   git_ref?: string;
   pr_url?: string;
   argo_sync_result?: string;
+}
+
+export interface ProviderEntry {
+  id: string;
+  name: string;
+  category: string;
+  status: 'active' | 'available' | 'disabled';
+  capabilities: string[];
+  metadata?: Record<string, string>;
+  notes?: string;
+}
+
+export interface CompatibilityEntry {
+  component: string;
+  supported_versions: string;
+  integration_role: string;
+  constraints?: string;
+}
+
+export interface ProviderCatalog {
+  hub_version: string;
+  signal_adapters: ProviderEntry[];
+  git_providers: ProviderEntry[];
+  capi_providers: ProviderEntry[];
+  llm_providers: ProviderEntry[];
+  lifecycle_adapters: ProviderEntry[];
+  identity_providers: ProviderEntry[];
+  compatibility_matrix: CompatibilityEntry[];
 }
 
 export class ApiError extends Error {

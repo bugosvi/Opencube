@@ -3,8 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
@@ -95,5 +98,74 @@ func TestAgentTLSDefaultsAndRetryUnseenOnPostFailure(t *testing.T) {
 	}
 	if signalCalls.Load() != 2 {
 		t.Fatalf("expected deduplication on cycle 3 (total 2 calls), got %d", signalCalls.Load())
+	}
+	if rtDefault.cfg.Version != "v0.3.0" {
+		t.Fatalf("expected default agent version v0.3.0, got %q", rtDefault.cfg.Version)
+	}
+}
+
+func TestAgentSPIFFESVIDFileHotReloadAndUnixSocket(t *testing.T) {
+	dir := t.TempDir()
+	svidPath := filepath.Join(dir, "jwt_svid.token")
+	if err := os.WriteFile(svidPath, []byte("svid-token-v1\n"), 0o600); err != nil {
+		t.Fatalf("write svid v1: %v", err)
+	}
+
+	var gotAuth atomic.Value
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hubSrv.Close()
+
+	rt := NewRuntime(Config{
+		HubURL:         hubSrv.URL,
+		ClusterID:      "cls-spiffe",
+		SPIFFESVIDFile: svidPath,
+		HTTPClient:     hubSrv.Client(),
+	})
+
+	if err := rt.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce v1: %v", err)
+	}
+	if gotAuth.Load() != "Bearer svid-token-v1" {
+		t.Fatalf("expected rotated svid v1 bearer token, got %v", gotAuth.Load())
+	}
+
+	if err := os.WriteFile(svidPath, []byte("svid-token-v2\n"), 0o600); err != nil {
+		t.Fatalf("write svid v2: %v", err)
+	}
+	if err := rt.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce v2: %v", err)
+	}
+	if gotAuth.Load() != "Bearer svid-token-v2" {
+		t.Fatalf("expected rotated svid v2 bearer token, got %v", gotAuth.Load())
+	}
+
+	sockPath := filepath.Join(dir, "agent.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	defer ln.Close()
+	unixSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "unix-svid-token-99"})
+		}),
+	}
+	go func() { _ = unixSrv.Serve(ln) }()
+	defer unixSrv.Close()
+
+	rtSock := NewRuntime(Config{
+		HubURL:               hubSrv.URL,
+		ClusterID:            "cls-spiffe",
+		SPIFFEEndpointSocket: "unix://" + sockPath,
+		HTTPClient:           hubSrv.Client(),
+	})
+	if err := rtSock.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce unix socket: %v", err)
+	}
+	if gotAuth.Load() != "Bearer unix-svid-token-99" {
+		t.Fatalf("expected unix socket svid bearer token, got %v", gotAuth.Load())
 	}
 }

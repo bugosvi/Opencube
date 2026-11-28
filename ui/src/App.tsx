@@ -33,11 +33,13 @@ import {
   HubOverview,
   Incident,
   Proposal,
+  ProviderCatalog,
   SidecarBinding,
+  Tenant,
   apiFetch,
 } from './api';
 
-type TabKey = 'clusters' | 'incidents' | 'proposals' | 'policies' | 'sidecars' | 'audit';
+type TabKey = 'clusters' | 'incidents' | 'proposals' | 'policies' | 'sidecars' | 'ecosystem' | 'audit';
 
 const TOKEN_KEY = 'opencube_v1_token';
 
@@ -63,7 +65,7 @@ function safeHttpUrl(u?: string): string | undefined {
 
 export default function App() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) || '');
-  const [principal, setPrincipal] = useState<{ actor_id: string; name?: string; role: string } | null>(null);
+  const [principal, setPrincipal] = useState<{ actor_id: string; name?: string; role: string; tenant_id?: string } | null>(null);
   const [authError, setAuthError] = useState<string>('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginEmail, setLoginEmail] = useState('sre@opencube.io');
@@ -79,6 +81,8 @@ export default function App() {
   const [policies, setPolicies] = useState<GuardrailPolicy[]>([]);
   const [sidecars, setSidecars] = useState<SidecarBinding[]>([]);
   const [audits, setAudits] = useState<AuditEvent[]>([]);
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [providerCatalog, setProviderCatalog] = useState<ProviderCatalog | null>(null);
   const [activeProposalId, setActiveProposalId] = useState<string>('');
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -102,8 +106,8 @@ export default function App() {
       try {
         const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
         const init = signal ? { signal } : undefined;
-        const [me, ov, cls, incs, props, pols, scs, auds] = await Promise.all([
-          apiFetch<{ actor_id: string; name?: string; role: string }>('/api/v1/auth/me', token, init),
+        const [me, ov, cls, incs, props, pols, scs, auds, tens, provs] = await Promise.all([
+          apiFetch<{ actor_id: string; name?: string; role: string; tenant_id?: string }>('/api/v1/auth/me', token, init),
           apiFetch<HubOverview>('/api/v1/overview', token, init),
           apiFetch<Cluster[]>('/api/v1/clusters', token, init),
           apiFetch<Incident[]>(`/api/v1/incidents${qs}`, token, init),
@@ -111,6 +115,8 @@ export default function App() {
           apiFetch<GuardrailPolicy[]>(`/api/v1/policies${qs}`, token, init),
           apiFetch<SidecarBinding[]>(`/api/v1/sidecars${qs}`, token, init),
           apiFetch<AuditEvent[]>(`/api/v1/audit-events${qs}`, token, init),
+          apiFetch<Tenant[]>('/api/v1/tenants', token, init),
+          apiFetch<ProviderCatalog>('/api/v1/providers', token, init),
         ]);
         if (signal?.aborted) return;
         setPrincipal(me);
@@ -121,6 +127,8 @@ export default function App() {
         setPolicies(pols);
         setSidecars(scs);
         setAudits(auds);
+        setTenants(tens);
+        setProviderCatalog(provs);
         setActiveProposalId((prev) => {
           if (props.length === 0) return '';
           return props.some((p) => p.id === prev) ? prev : props[0].id;
@@ -334,7 +342,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-xl font-semibold tracking-tight text-white">OpenCube Control Plane</h1>
-              <p className="text-xs text-slate-400">Policy Autonomy + Hybrid Intelligence (V2)</p>
+              <p className="text-xs text-slate-400">Platform Hardening & Ecosystem (V3)</p>
             </div>
           </div>
 
@@ -402,10 +410,10 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <span className="font-semibold tracking-tight text-white">OpenCube</span>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                    {overview?.hub_mode || 'multi'}-hub · {overview?.version || 'v0.2.0'}
+                    {overview?.hub_mode || 'multi'}-hub · {overview?.version || 'v0.3.0'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400">Import-First & CAPI RKE2 · Safe Agentic GitOps</p>
+                <p className="text-[11px] text-slate-400">Import, Rancher & CAPI RKE2 · Guarded Agentic GitOps</p>
               </div>
             </div>
 
@@ -468,6 +476,11 @@ export default function App() {
             </button>
             <div className="flex items-center gap-2 pl-2 border-l border-slate-800 text-xs text-slate-300">
               <span className="font-mono text-slate-400">{principal?.actor_id}</span>
+              {principal?.tenant_id && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                  tenant:{principal.tenant_id}
+                </span>
+              )}
               {principal?.role && (
                 <span className="text-[10px] uppercase px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                   {principal.role}
@@ -518,6 +531,7 @@ export default function App() {
           <TabBtn active={tab === 'proposals'} onClick={() => setTab('proposals')} icon={<GitPullRequest className="w-4 h-4" />} label={`Proposals (${proposals.length})`} />
           <TabBtn active={tab === 'policies'} onClick={() => setTab('policies')} icon={<Shield className="w-4 h-4" />} label={`Guardrail Policies (${policies.length})`} />
           <TabBtn active={tab === 'sidecars'} onClick={() => setTab('sidecars')} icon={<Eye className="w-4 h-4" />} label={`Opt-In Sidecars (${sidecars.length})`} />
+          <TabBtn active={tab === 'ecosystem'} onClick={() => setTab('ecosystem')} icon={<Boxes className="w-4 h-4" />} label={`Tenants & Ecosystem (${tenants.length})`} />
           <TabBtn active={tab === 'audit'} onClick={() => setTab('audit')} icon={<ScrollText className="w-4 h-4" />} label={`Audit Trail (${audits.length})`} />
         </nav>
 
@@ -556,7 +570,9 @@ export default function App() {
                   const agentState = c.agent_status?.status || c.status;
                   const monHref = safeHttpUrl(c.monitoring_url);
                   const argoHref = safeHttpUrl(c.argo_binding?.argo_ui_url);
+                  const rancherHref = safeHttpUrl(c.rancher_ui_url);
                   const isCAPI = c.onboarding_path === 'capi';
+                  const isRancher = c.onboarding_path === 'rancher' || Boolean(c.rancher_cluster_id);
                   return (
                     <div key={c.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-5 flex flex-col justify-between gap-4">
                       <div>
@@ -570,9 +586,19 @@ export default function App() {
                               <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-slate-800/70 text-slate-300">
                                 {c.environment}
                               </span>
+                              {c.tenant_id && (
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700">
+                                  tenant:{c.tenant_id}
+                                </span>
+                              )}
                               {isCAPI && (
                                 <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
                                   CAPI · {c.capi_spec?.infra_provider || 'rke2'}
+                                </span>
+                              )}
+                              {isRancher && (
+                                <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  Rancher · {c.rancher_cluster_id || 'linked'}
                                 </span>
                               )}
                             </div>
@@ -618,7 +644,13 @@ export default function App() {
                               Agent <code className="text-slate-200">{c.agent_status.agent_id}</code> · K8s{' '}
                               {c.agent_status.k8s_version || 'unknown'} · {c.agent_status.node_count} nodes
                             </span>
-                            <span>SA: least-privilege</span>
+                            {c.agent_status.spiffe_id ? (
+                              <span className="text-emerald-300 font-mono truncate max-w-[180px]" title={c.agent_status.spiffe_id}>
+                                SPIFFE JWT-SVID
+                              </span>
+                            ) : (
+                              <span>SA: least-privilege</span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -652,6 +684,16 @@ export default function App() {
                           )}
                         </div>
                         <div className="flex items-center gap-3">
+                          {rancherHref && (
+                            <a
+                              href={rancherHref}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300"
+                            >
+                              Rancher Explorer <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
                           {monHref && (
                             <a
                               href={monHref}
@@ -854,6 +896,16 @@ export default function App() {
                           <div className="flex flex-wrap items-center gap-2 mb-1">
                             <ProposalStatusPill status={selectedProposal.status} />
                             <SeverityPill severity={selectedProposal.severity} />
+                            {selectedProposal.is_canary && (
+                              <span className="px-2 py-0.5 rounded text-[10px] uppercase font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                canary
+                              </span>
+                            )}
+                            {selectedProposal.coordination_id && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                                {selectedProposal.coordination_id}
+                              </span>
+                            )}
                             {typeof selectedProposal.confidence === 'number' && selectedProposal.confidence > 0 && (
                               <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
                                 confidence {(selectedProposal.confidence * 100).toFixed(0)}%
@@ -975,8 +1027,8 @@ export default function App() {
               <div>
                 <h2 className="text-sm font-semibold text-white">Active Guardrail Policies</h2>
                 <p className="text-xs text-slate-400">
-                  V2 supports <code className="text-cyan-300">propose</code>, <code className="text-rose-300">deny</code>, and single-cluster/namespace{' '}
-                  <code className="text-emerald-300">auto-git</code> for explicit allowlisted runbooks above confidence thresholds (cross-cluster auto-git deferred to V3).
+                  V3 supports <code className="text-cyan-300">propose</code>, <code className="text-rose-300">deny</code>, single-cluster{' '}
+                  <code className="text-emerald-300">auto-git</code>, and guarded cross-cluster rollouts with blast-radius caps &amp; canary staging.
                 </p>
               </div>
               {canMutate && (
@@ -1037,6 +1089,12 @@ export default function App() {
                           <div className="text-[11px] font-mono text-emerald-300">
                             runbooks=[{pol.constraints.allowlisted_runbooks.join(', ')}] · minConf≥
                             {(pol.constraints.min_confidence || 0.8).toFixed(2)}
+                          </div>
+                        )}
+                        {pol.constraints.cross_cluster?.enabled && (
+                          <div className="text-[11px] font-mono text-amber-300">
+                            crossCluster: maxClusters={pol.constraints.cross_cluster.max_clusters || 0} · canaryFirst=
+                            {String(Boolean(pol.constraints.cross_cluster.canary_first))}
                           </div>
                         )}
                       </td>
@@ -1130,6 +1188,79 @@ export default function App() {
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* TAB: TENANTS & ECOSYSTEM REGISTRY */}
+        {tab === 'ecosystem' && (
+          <section className="space-y-6">
+            <div className="space-y-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Soft Multi-Tenant & Hub-of-Hubs Boundaries</h2>
+                <p className="text-xs text-slate-400">
+                  Tenants isolate cluster, policy, incident, and proposal visibility while enforcing Git organization boundaries and global policy inheritance.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {tenants.map((t) => (
+                  <div key={t.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white text-sm">{t.name}</span>
+                      <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                        {t.slug}
+                      </span>
+                    </div>
+                    <div className="text-slate-400 font-mono text-[11px]">
+                      max_clusters={t.max_clusters > 0 ? t.max_clusters : 'unlimited'} · allowed_git_orgs=
+                      {t.allowed_git_orgs && t.allowed_git_orgs.length > 0 ? t.allowed_git_orgs.join(', ') : '*'}
+                    </div>
+                    {t.global_policy_repo_url && (
+                      <div className="text-[11px] font-mono text-indigo-300 truncate">
+                        global_policy_repo: {t.global_policy_repo_url}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {providerCatalog && (
+              <div className="space-y-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Provider Ecosystem & Compatibility Matrix ({providerCatalog.hub_version})</h2>
+                  <p className="text-xs text-slate-400">
+                    Active and available BYO signal, Git, CAPI, LLM, Rancher inventory, and SPIFFE/Multi-IdP identity integrations.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  {[
+                    ...providerCatalog.signal_adapters,
+                    ...providerCatalog.lifecycle_adapters,
+                    ...providerCatalog.identity_providers,
+                    ...providerCatalog.llm_providers,
+                  ].map((prov) => (
+                    <div key={`${prov.category}-${prov.id}`} className="rounded-xl bg-slate-900/70 border border-slate-800 p-3.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-100">{prov.name}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-semibold border ${
+                            prov.status === 'active'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : prov.status === 'available'
+                              ? 'bg-slate-800 text-cyan-300 border-slate-700'
+                              : 'bg-slate-900 text-slate-500 border-slate-800'
+                          }`}
+                        >
+                          {prov.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400">{prov.capabilities.join(' · ')}</div>
+                      {prov.notes && <div className="text-[11px] text-slate-400">{prov.notes}</div>}
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </section>

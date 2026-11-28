@@ -110,10 +110,36 @@ func ValidateHTTPURL(raw string) error {
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("invalid URL scheme %q: only http and https are allowed", u.Scheme)
 	}
+	if u.User != nil {
+		return fmt.Errorf("invalid URL %q: embedded userinfo credentials are forbidden", raw)
+	}
 	if u.Host == "" {
 		return fmt.Errorf("invalid URL %q: missing host", raw)
 	}
 	return nil
+}
+
+func validateBaseServerHTTPURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if err := ValidateHTTPURL(trimmed); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL %q: %w", raw, err)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("invalid URL %q: query strings and fragments are forbidden", raw)
+	}
+	return u, nil
+}
+
+func isGitHubHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "github.com" || strings.HasSuffix(h, ".github.com")
 }
 
 // ValidateHHMM validates a strict 24-hour UTC time string (00:00-23:59).
@@ -135,7 +161,219 @@ type HubMode string
 const (
 	HubModeSingle HubMode = "single"
 	HubModeMulti  HubMode = "multi"
+
+	DefaultTenantID = "default"
 )
+
+var gitOrgSegmentRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9._-]*[a-zA-Z0-9])?$`)
+
+type Tenant struct {
+	ID                  string    `json:"id" yaml:"id"`
+	Name                string    `json:"name" yaml:"name"`
+	Slug                string    `json:"slug" yaml:"slug"`
+	GlobalPolicyRepoURL string    `json:"global_policy_repo_url,omitempty" yaml:"global_policy_repo_url,omitempty"`
+	AllowedGitOrgs      []string  `json:"allowed_git_orgs,omitempty" yaml:"allowed_git_orgs,omitempty"`
+	MaxClusters         int       `json:"max_clusters,omitempty" yaml:"max_clusters,omitempty"`
+	CreatedAt           time.Time `json:"created_at" yaml:"created_at"`
+}
+
+func slugifyName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if len(s) > 63 {
+		s = strings.Trim(s[:63], "-")
+	}
+	return s
+}
+
+func (t *Tenant) Validate() error {
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Name == "" {
+		return errors.New("tenant name is required")
+	}
+	t.Slug = strings.ToLower(strings.TrimSpace(t.Slug))
+	t.ID = strings.ToLower(strings.TrimSpace(t.ID))
+	if t.Slug == "" && t.ID != "" {
+		t.Slug = t.ID
+	}
+	if t.Slug == "" {
+		t.Slug = slugifyName(t.Name)
+	}
+	if err := ValidateDNS1123Label(t.Slug); err != nil {
+		return fmt.Errorf("tenant slug: %w", err)
+	}
+	if t.ID == "" {
+		t.ID = t.Slug
+	}
+	if err := ValidateDNS1123Label(t.ID); err != nil {
+		return fmt.Errorf("tenant id: %w", err)
+	}
+	t.GlobalPolicyRepoURL = strings.TrimSpace(t.GlobalPolicyRepoURL)
+	if t.GlobalPolicyRepoURL != "" {
+		if _, _, err := ExtractGitRepoOrg(t.GlobalPolicyRepoURL); err != nil {
+			return fmt.Errorf("global_policy_repo_url: %w", err)
+		}
+	}
+	if t.MaxClusters < 0 {
+		return errors.New("max_clusters must be >= 0")
+	}
+	var cleanedOrgs []string
+	for _, rawOrg := range t.AllowedGitOrgs {
+		org := strings.Trim(strings.TrimSpace(rawOrg), "/")
+		if org == "" {
+			continue
+		}
+		if org == "*" || strings.Contains(org, "://") || strings.Contains(org, "\\") || strings.Contains(org, "..") {
+			return fmt.Errorf("invalid allowed_git_orgs entry %q: must be an explicit Git organization or group path", rawOrg)
+		}
+		for _, seg := range strings.Split(org, "/") {
+			if seg == "" || seg == "." || seg == ".." || !gitOrgSegmentRe.MatchString(seg) {
+				return fmt.Errorf("invalid allowed_git_orgs entry %q: invalid segment %q", rawOrg, seg)
+			}
+		}
+		cleanedOrgs = append(cleanedOrgs, org)
+	}
+	t.AllowedGitOrgs = cleanedOrgs
+	if t.GlobalPolicyRepoURL != "" {
+		if err := t.ValidateRepoOrgBoundary(t.GlobalPolicyRepoURL); err != nil {
+			return fmt.Errorf("global_policy_repo_url: %w", err)
+		}
+	}
+	return nil
+}
+
+// ExtractGitRepoOrg parses an HTTP(S) Git repository URL and returns its top-level organization
+// and full owner/group namespace path (e.g. for GitLab subgroups).
+func ExtractGitRepoOrg(rawRepoURL string) (string, string, error) {
+	return ExtractGitRepoOrgForProvider(rawRepoURL, "")
+}
+
+// ExtractGitRepoOrgForProvider parses an HTTP(S), ssh://, or SCP-style Git repository URL
+// and enforces provider-specific path rules (strictly 2 segments <owner>/<repo> for GitHub;
+// full namespace path for GitLab; no embedded HTTP credentials, query parameters, or fragments).
+func ExtractGitRepoOrgForProvider(rawRepoURL string, provider GitProviderType) (string, string, error) {
+	trimmed := strings.TrimSpace(rawRepoURL)
+	if trimmed == "" {
+		return "", "", errors.New("repo_url is empty")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "", errors.New("invalid repo_url: contains control characters")
+		}
+	}
+
+	var host, rawPath string
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+		u, err := validateBaseServerHTTPURL(trimmed)
+		if err != nil {
+			return "", "", err
+		}
+		host = u.Hostname()
+		rawPath = u.Path
+	case strings.HasPrefix(lower, "ssh://"):
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid SSH repo_url %q: %w", rawRepoURL, err)
+		}
+		if u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				return "", "", errors.New("invalid SSH repo_url: embedded password credentials are forbidden")
+			}
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return "", "", errors.New("invalid SSH repo_url: query parameters and fragments are forbidden")
+		}
+		host = strings.TrimSpace(u.Hostname())
+		if host == "" {
+			return "", "", fmt.Errorf("invalid SSH repo_url %q: missing host", rawRepoURL)
+		}
+		rawPath = u.Path
+	case !strings.Contains(trimmed, "://") && strings.Contains(trimmed, "@") && strings.Contains(trimmed, ":"):
+		if strings.ContainsAny(trimmed, "?# \t") {
+			return "", "", errors.New("invalid SCP repo_url: query parameters, fragments, and whitespace are forbidden")
+		}
+		colonIdx := strings.Index(trimmed, ":")
+		userHost := trimmed[:colonIdx]
+		rawPath = trimmed[colonIdx+1:]
+		atIdx := strings.LastIndex(userHost, "@")
+		if atIdx <= 0 || atIdx == len(userHost)-1 {
+			return "", "", fmt.Errorf("invalid SCP repo_url %q", rawRepoURL)
+		}
+		userPart := userHost[:atIdx]
+		if strings.Contains(userPart, ":") {
+			return "", "", errors.New("invalid SCP repo_url: embedded password credentials are forbidden")
+		}
+		host = strings.TrimSpace(userHost[atIdx+1:])
+		if host == "" {
+			return "", "", fmt.Errorf("invalid SCP repo_url %q: missing host", rawRepoURL)
+		}
+	default:
+		u, err := validateBaseServerHTTPURL(trimmed)
+		if err != nil {
+			return "", "", err
+		}
+		host = u.Hostname()
+		rawPath = u.Path
+	}
+
+	cleanPath := strings.Trim(strings.TrimSuffix(strings.TrimRight(rawPath, "/"), ".git"), "/")
+	parts := strings.Split(cleanPath, "/")
+	if len(parts) < 2 {
+		return "", "", fmt.Errorf("repo_url %q must include <org>/<repo> path", rawRepoURL)
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "\\") {
+			return "", "", fmt.Errorf("repo_url %q contains invalid path segment", rawRepoURL)
+		}
+	}
+	if provider == GitProviderGitHub || isGitHubHost(host) {
+		if len(parts) != 2 {
+			return "", "", fmt.Errorf("github repo_url %q must have strictly 2 path segments (<owner>/<repo>)", rawRepoURL)
+		}
+	}
+	return parts[0], strings.Join(parts[:len(parts)-1], "/"), nil
+}
+
+// ValidateRepoOrgBoundary enforces that repoURL belongs to one of the tenant's AllowedGitOrgs when configured.
+func (t *Tenant) ValidateRepoOrgBoundary(repoURL string) error {
+	return t.ValidateRepoOrgBoundaryForProvider(repoURL, "")
+}
+
+// ValidateRepoOrgBoundaryForProvider enforces AllowedGitOrgs using provider-aware URL parsing and strict
+// full-namespace / explicit subgroup prefix matching.
+func (t *Tenant) ValidateRepoOrgBoundaryForProvider(repoURL string, provider GitProviderType) error {
+	if t == nil || len(t.AllowedGitOrgs) == 0 {
+		return nil
+	}
+	_, fullNS, err := ExtractGitRepoOrgForProvider(repoURL, provider)
+	if err != nil {
+		return fmt.Errorf("tenant %q enforces allowed_git_orgs %v: %w", t.Slug, t.AllowedGitOrgs, err)
+	}
+	lowerFullNS := strings.ToLower(fullNS)
+	for _, allowed := range t.AllowedGitOrgs {
+		lowerAllowed := strings.ToLower(strings.Trim(strings.TrimSpace(allowed), "/"))
+		if lowerAllowed == "" {
+			continue
+		}
+		if lowerFullNS == lowerAllowed || strings.HasPrefix(lowerFullNS, lowerAllowed+"/") {
+			return nil
+		}
+	}
+	return fmt.Errorf("repo_url %q (namespace %q) is outside tenant %q allowed_git_orgs %v", repoURL, fullNS, t.Slug, t.AllowedGitOrgs)
+}
 
 type GitTopology string
 
@@ -223,12 +461,15 @@ type CAPIClusterSpec struct {
 
 type Cluster struct {
 	ID                string            `json:"id" yaml:"id"`
+	TenantID          string            `json:"tenant_id,omitempty" yaml:"tenant_id,omitempty"`
 	Name              string            `json:"name" yaml:"name"`
 	Distribution      string            `json:"distribution" yaml:"distribution"` // eks, aks, gke, openshift, rke2, k3s, vanilla
 	Environment       string            `json:"environment" yaml:"environment"`   // production, staging, dev
 	APIServerURL      string            `json:"api_server_url,omitempty" yaml:"api_server_url,omitempty"`
 	Labels            map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
-	OnboardingPath    string            `json:"onboarding_path" yaml:"onboarding_path"` // import or capi
+	OnboardingPath    string            `json:"onboarding_path" yaml:"onboarding_path"` // import, capi, or rancher
+	RancherClusterID  string            `json:"rancher_cluster_id,omitempty" yaml:"rancher_cluster_id,omitempty"`
+	RancherUIURL      string            `json:"rancher_ui_url,omitempty" yaml:"rancher_ui_url,omitempty"`
 	MonitoringURL     string            `json:"monitoring_url,omitempty" yaml:"monitoring_url,omitempty"`
 	PrometheusURL     string            `json:"prometheus_url,omitempty" yaml:"prometheus_url,omitempty"`
 	Status            string            `json:"status" yaml:"status"` // pending-agent, provisioning, healthy, degraded
@@ -244,6 +485,14 @@ func (c *Cluster) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("cluster name is required")
 	}
+	if strings.TrimSpace(c.TenantID) == "" {
+		c.TenantID = DefaultTenantID
+	} else {
+		c.TenantID = strings.ToLower(strings.TrimSpace(c.TenantID))
+		if err := ValidateDNS1123Label(c.TenantID); err != nil {
+			return fmt.Errorf("tenant_id: %w", err)
+		}
+	}
 	if strings.TrimSpace(c.Distribution) == "" {
 		c.Distribution = "kubernetes"
 	}
@@ -253,11 +502,28 @@ func (c *Cluster) Validate() error {
 	if strings.TrimSpace(c.OnboardingPath) == "" {
 		c.OnboardingPath = "import"
 	}
-	if c.OnboardingPath != "import" && c.OnboardingPath != "capi" {
-		return fmt.Errorf("unsupported onboarding_path %q: must be 'import' or 'capi'", c.OnboardingPath)
+	if c.OnboardingPath != "import" && c.OnboardingPath != "capi" && c.OnboardingPath != "rancher" {
+		return fmt.Errorf("unsupported onboarding_path %q: must be 'import', 'capi', or 'rancher'", c.OnboardingPath)
+	}
+	if c.OnboardingPath == "rancher" && strings.TrimSpace(c.RancherClusterID) == "" {
+		return errors.New("rancher_cluster_id is required when onboarding_path is 'rancher'")
+	}
+	if rid := strings.TrimSpace(c.RancherClusterID); rid != "" {
+		if rid == "." || rid == ".." || strings.ContainsAny(rid, "/\\") {
+			return fmt.Errorf("invalid rancher_cluster_id %q", rid)
+		}
+		for _, r := range rid {
+			if r <= 0x20 || r == 0x7f {
+				return fmt.Errorf("invalid rancher_cluster_id %q: contains whitespace or control characters", rid)
+			}
+		}
+		c.RancherClusterID = rid
 	}
 	if err := ValidateHTTPURL(c.APIServerURL); err != nil {
 		return fmt.Errorf("api_server_url: %w", err)
+	}
+	if err := ValidateHTTPURL(c.RancherUIURL); err != nil {
+		return fmt.Errorf("rancher_ui_url: %w", err)
 	}
 	if err := ValidateHTTPURL(c.MonitoringURL); err != nil {
 		return fmt.Errorf("monitoring_url: %w", err)
@@ -322,11 +588,15 @@ func (g *GitBinding) Validate() error {
 	if g.Provider != GitProviderLocal && strings.TrimSpace(g.RepoURL) == "" {
 		return errors.New("git binding repo_url is required")
 	}
-	if err := ValidateHTTPURL(g.RepoURL); err != nil {
-		return fmt.Errorf("repo_url: %w", err)
+	if strings.TrimSpace(g.RepoURL) != "" {
+		if _, _, err := ExtractGitRepoOrgForProvider(g.RepoURL, g.Provider); err != nil {
+			return fmt.Errorf("repo_url: %w", err)
+		}
 	}
-	if err := ValidateHTTPURL(g.PolicyRepoURL); err != nil {
-		return fmt.Errorf("policy_repo_url: %w", err)
+	if strings.TrimSpace(g.PolicyRepoURL) != "" {
+		if _, _, err := ExtractGitRepoOrgForProvider(g.PolicyRepoURL, g.Provider); err != nil {
+			return fmt.Errorf("policy_repo_url: %w", err)
+		}
 	}
 	return nil
 }
@@ -349,7 +619,14 @@ func (a *ArgoBinding) Validate() error {
 	if strings.TrimSpace(a.ClusterID) == "" {
 		return errors.New("argo binding cluster_id is required")
 	}
-	if err := ValidateHTTPURL(a.ServerURL); err != nil {
+	a.Mode = strings.ToLower(strings.TrimSpace(a.Mode))
+	if a.Mode == "" {
+		a.Mode = "byo"
+	}
+	if a.Mode != "byo" && a.Mode != "hub-managed" {
+		return fmt.Errorf("unsupported argo mode %q: only 'byo' and 'hub-managed' are permitted", a.Mode)
+	}
+	if _, err := validateBaseServerHTTPURL(a.ServerURL); err != nil {
 		return fmt.Errorf("argo_server_url: %w", err)
 	}
 	if err := ValidateHTTPURL(a.ArgoUIURL); err != nil {
@@ -367,20 +644,30 @@ type PolicyMatch struct {
 	Labels     map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
 }
 
+type CrossClusterConstraints struct {
+	Enabled                  bool `json:"enabled" yaml:"enabled"`
+	MaxClusters              int  `json:"max_clusters,omitempty" yaml:"max_clusters,omitempty"`
+	CanaryFirst              bool `json:"canary_first,omitempty" yaml:"canary_first,omitempty"`
+	AllowCrossClusterAutoGit bool `json:"allow_cross_cluster_auto_git,omitempty" yaml:"allow_cross_cluster_auto_git,omitempty"`
+	RequiredQuorumReviewers  int  `json:"required_quorum_reviewers,omitempty" yaml:"required_quorum_reviewers,omitempty"`
+}
+
 type PolicyConstraints struct {
-	MaxReplicaDelta       int      `json:"max_replica_delta,omitempty" yaml:"max_replica_delta,omitempty"`
-	MaxNamespaces         int      `json:"max_namespaces,omitempty" yaml:"max_namespaces,omitempty"`
-	AllowlistedNamespaces []string `json:"allowlisted_namespaces,omitempty" yaml:"allowlisted_namespaces,omitempty"`
-	RequiredReviewers     int      `json:"required_reviewers,omitempty" yaml:"required_reviewers,omitempty"`
-	AllowedStartUTC       string   `json:"allowed_start_utc,omitempty" yaml:"allowed_start_utc,omitempty"` // HH:MM
-	AllowedEndUTC         string   `json:"allowed_end_utc,omitempty" yaml:"allowed_end_utc,omitempty"`     // HH:MM
-	AllowlistedRunbooks   []string `json:"allowlisted_runbooks,omitempty" yaml:"allowlisted_runbooks,omitempty"`
-	MinConfidence         float64  `json:"min_confidence,omitempty" yaml:"min_confidence,omitempty"`
-	RequireSignedRunbook  bool     `json:"require_signed_runbook,omitempty" yaml:"require_signed_runbook,omitempty"`
+	MaxReplicaDelta       int                     `json:"max_replica_delta,omitempty" yaml:"max_replica_delta,omitempty"`
+	MaxNamespaces         int                     `json:"max_namespaces,omitempty" yaml:"max_namespaces,omitempty"`
+	AllowlistedNamespaces []string                `json:"allowlisted_namespaces,omitempty" yaml:"allowlisted_namespaces,omitempty"`
+	RequiredReviewers     int                     `json:"required_reviewers,omitempty" yaml:"required_reviewers,omitempty"`
+	AllowedStartUTC       string                  `json:"allowed_start_utc,omitempty" yaml:"allowed_start_utc,omitempty"` // HH:MM
+	AllowedEndUTC         string                  `json:"allowed_end_utc,omitempty" yaml:"allowed_end_utc,omitempty"`     // HH:MM
+	AllowlistedRunbooks   []string                `json:"allowlisted_runbooks,omitempty" yaml:"allowlisted_runbooks,omitempty"`
+	MinConfidence         float64                 `json:"min_confidence,omitempty" yaml:"min_confidence,omitempty"`
+	RequireSignedRunbook  bool                    `json:"require_signed_runbook,omitempty" yaml:"require_signed_runbook,omitempty"`
+	CrossCluster          CrossClusterConstraints `json:"cross_cluster,omitempty" yaml:"cross_cluster,omitempty"`
 }
 
 type GuardrailPolicy struct {
 	ID          string            `json:"id" yaml:"id"`
+	TenantID    string            `json:"tenant_id,omitempty" yaml:"tenant_id,omitempty"`
 	Name        string            `json:"name" yaml:"name"`
 	Description string            `json:"description,omitempty" yaml:"description,omitempty"`
 	Scope       PolicyScope       `json:"scope" yaml:"scope"`
@@ -532,11 +819,122 @@ func (p *GuardrailPolicy) ValidateV2() error {
 	return nil
 }
 
+// ValidateV3 validates GuardrailPolicy for OpenCube V3:
+// permits deny, propose, single-cluster/namespace auto-git, and explicitly guarded cross-cluster auto-git
+// (requiring CrossCluster.Enabled, AllowCrossClusterAutoGit, MaxClusters > 0, AllowlistedRunbooks,
+// RequireSignedRunbook, and MinConfidence >= 0.90).
+func (p *GuardrailPolicy) ValidateV3() error {
+	if strings.TrimSpace(p.Name) == "" {
+		return errors.New("policy name is required")
+	}
+	if strings.TrimSpace(p.TenantID) == "" {
+		p.TenantID = DefaultTenantID
+	} else {
+		p.TenantID = strings.ToLower(strings.TrimSpace(p.TenantID))
+		if err := ValidateDNS1123Label(p.TenantID); err != nil {
+			return fmt.Errorf("tenant_id: %w", err)
+		}
+	}
+	if p.Priority < 0 {
+		return errors.New("policy priority must be >= 0")
+	}
+	if p.Scope == "" {
+		p.Scope = PolicyScopeCluster
+	}
+	switch p.Scope {
+	case PolicyScopeGlobal, PolicyScopeCluster, PolicyScopeNamespace, PolicyScopeLabelSelector:
+	default:
+		return fmt.Errorf("invalid policy scope %q", p.Scope)
+	}
+	if p.Scope == PolicyScopeCluster && strings.TrimSpace(p.ClusterID) == "" {
+		return errors.New("cluster-scoped policy requires cluster_id")
+	}
+	if p.Scope == PolicyScopeNamespace && strings.TrimSpace(p.Namespace) == "" {
+		return errors.New("namespace-scoped policy requires namespace")
+	}
+	if p.Scope == PolicyScopeLabelSelector && len(p.Match.Labels) == 0 {
+		return errors.New("label-selector policy requires non-empty match.labels")
+	}
+
+	if p.Constraints.MaxReplicaDelta < 0 {
+		return errors.New("constraints.max_replica_delta must be >= 0")
+	}
+	if p.Constraints.MaxNamespaces < 0 {
+		return errors.New("constraints.max_namespaces must be >= 0")
+	}
+	if p.Constraints.RequiredReviewers < 0 {
+		return errors.New("constraints.required_reviewers must be >= 0")
+	}
+	if p.Constraints.CrossCluster.MaxClusters < 0 {
+		return errors.New("constraints.cross_cluster.max_clusters must be >= 0")
+	}
+	if p.Constraints.CrossCluster.RequiredQuorumReviewers < 0 {
+		return errors.New("constraints.cross_cluster.required_quorum_reviewers must be >= 0")
+	}
+	if p.Constraints.CrossCluster.Enabled && p.Constraints.CrossCluster.MaxClusters <= 0 {
+		return errors.New("constraints.cross_cluster.max_clusters must be > 0 when cross_cluster.enabled is true")
+	}
+	if math.IsNaN(p.Constraints.MinConfidence) || math.IsInf(p.Constraints.MinConfidence, 0) || p.Constraints.MinConfidence < 0 || p.Constraints.MinConfidence > 1.0 {
+		return errors.New("constraints.min_confidence must be between 0.0 and 1.0")
+	}
+	if (p.Constraints.AllowedStartUTC != "") != (p.Constraints.AllowedEndUTC != "") {
+		return errors.New("constraints.allowed_start_utc and constraints.allowed_end_utc must both be specified together")
+	}
+	if p.Constraints.AllowedStartUTC != "" {
+		if err := ValidateHHMM(p.Constraints.AllowedStartUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_start_utc: %w", err)
+		}
+		if err := ValidateHHMM(p.Constraints.AllowedEndUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_end_utc: %w", err)
+		}
+	}
+
+	switch p.Effect {
+	case PolicyEffectDeny, PolicyEffectPropose:
+	case PolicyEffectAutoGit:
+		var cleaned []string
+		for _, rb := range p.Constraints.AllowlistedRunbooks {
+			rb = strings.TrimSpace(rb)
+			if rb == "*" {
+				return errors.New("constraints.allowlisted_runbooks must list explicit runbook actions or rule IDs; wildcard '*' is forbidden")
+			}
+			if rb != "" {
+				cleaned = append(cleaned, rb)
+			}
+		}
+		if len(cleaned) == 0 {
+			return errors.New("effect \"auto-git\" requires non-empty constraints.allowlisted_runbooks")
+		}
+		p.Constraints.AllowlistedRunbooks = cleaned
+
+		isCrossCluster := p.Scope == PolicyScopeGlobal || p.Scope == PolicyScopeLabelSelector || strings.TrimSpace(p.ClusterID) == ""
+		if isCrossCluster {
+			cc := p.Constraints.CrossCluster
+			if !cc.Enabled || !cc.AllowCrossClusterAutoGit || cc.MaxClusters <= 0 {
+				return fmt.Errorf("cross-cluster effect %q on scope %q requires constraints.cross_cluster.enabled=true, allow_cross_cluster_auto_git=true, and max_clusters > 0", p.Effect, p.Scope)
+			}
+			if !p.Constraints.RequireSignedRunbook {
+				return fmt.Errorf("cross-cluster effect %q requires constraints.require_signed_runbook=true", p.Effect)
+			}
+			if p.Constraints.MinConfidence < 0.90 {
+				return fmt.Errorf("cross-cluster effect %q requires constraints.min_confidence >= 0.90 (got %.2f)", p.Effect, p.Constraints.MinConfidence)
+			}
+		}
+	case PolicyEffectRuntimeAllowlist:
+		return fmt.Errorf("effect %q is disabled in OpenCube V3: only 'deny', 'propose', and 'auto-git' are permitted", p.Effect)
+	default:
+		return fmt.Errorf("invalid policy effect %q", p.Effect)
+	}
+
+	return nil
+}
+
 type AgentStatus struct {
 	AgentID         string    `json:"agent_id" yaml:"agent_id"`
 	ClusterID       string    `json:"cluster_id" yaml:"cluster_id"`
 	Version         string    `json:"version" yaml:"version"`
 	ServiceAccount  string    `json:"service_account" yaml:"service_account"`
+	SPIFFEID        string    `json:"spiffe_id,omitempty" yaml:"spiffe_id,omitempty"`
 	Status          string    `json:"status" yaml:"status"` // healthy, stale, degraded
 	K8sVersion      string    `json:"k8s_version,omitempty" yaml:"k8s_version,omitempty"`
 	NodeCount       int       `json:"node_count" yaml:"node_count"`
@@ -592,7 +990,10 @@ type Incident struct {
 
 type Proposal struct {
 	ID                string         `json:"id" yaml:"id"`
+	TenantID          string         `json:"tenant_id,omitempty" yaml:"tenant_id,omitempty"`
 	ClusterID         string         `json:"cluster_id" yaml:"cluster_id"`
+	CoordinationID    string         `json:"coordination_id,omitempty" yaml:"coordination_id,omitempty"`
+	IsCanary          bool           `json:"is_canary,omitempty" yaml:"is_canary,omitempty"`
 	IncidentID        string         `json:"incident_id" yaml:"incident_id"`
 	SignalID          string         `json:"signal_id" yaml:"signal_id"`
 	RuleID            string         `json:"rule_id" yaml:"rule_id"`
@@ -695,6 +1096,7 @@ func (s *SidecarBinding) Validate() error {
 type AuditEvent struct {
 	Seq            int64        `json:"seq,omitempty" yaml:"seq,omitempty"`
 	ID             string       `json:"id" yaml:"id"`
+	TenantID       string       `json:"tenant_id,omitempty" yaml:"tenant_id,omitempty"`
 	Timestamp      time.Time    `json:"timestamp" yaml:"timestamp"`
 	ActorID        string       `json:"actor_id" yaml:"actor_id"`
 	ActorType      string       `json:"actor_type" yaml:"actor_type"` // user, agent, hub, guardrails
@@ -712,7 +1114,9 @@ type AuditEvent struct {
 type HubOverview struct {
 	HubMode           HubMode `json:"hub_mode"`
 	Version           string  `json:"version"`
+	TotalTenants      int     `json:"total_tenants,omitempty"`
 	TotalClusters     int     `json:"total_clusters"`
+	RancherClusters   int     `json:"rancher_clusters,omitempty"`
 	HealthyAgents     int     `json:"healthy_agents"`
 	SyncedClusters    int     `json:"synced_clusters"`
 	OpenIncidents     int     `json:"open_incidents"`

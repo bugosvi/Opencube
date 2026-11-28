@@ -45,6 +45,8 @@ metadata:
     app.kubernetes.io/name: opencube-hub
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: opencube-hub
@@ -60,7 +62,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hub
-          image: ghcr.io/bugosvi/opencube-hub:v0.2.0
+          image: ghcr.io/bugosvi/opencube-hub:v0.3.0
           args:
             - "--listen=:8080"
             - "--hub-mode=multi"

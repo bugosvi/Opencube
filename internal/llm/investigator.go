@@ -94,12 +94,15 @@ func ValidateEndpointURL(rawURL string) error {
 	if u.Host == "" {
 		return fmt.Errorf("invalid LLM endpoint URL %q: missing host", SanitizeURL(trimmed))
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if forbiddenMetadataHosts[host] {
 		return fmt.Errorf("LLM endpoint host %q is forbidden (cloud metadata endpoint)", host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || host == "169.254.169.254" {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+			ip.Equal(net.ParseIP("169.254.169.254")) ||
+			ip.Equal(net.ParseIP("100.100.100.200")) ||
+			ip.Equal(net.ParseIP("fd00:ec2::254")) {
 			return fmt.Errorf("LLM endpoint IP %q is forbidden (link-local/metadata address)", host)
 		}
 	}
@@ -185,6 +188,13 @@ func NewInvestigator(cfg Config) (*Investigator, error) {
 
 func (inv *Investigator) HasRemoteEndpoint() bool {
 	return inv != nil && inv.endpoint != ""
+}
+
+func (inv *Investigator) Model() string {
+	if inv == nil {
+		return ""
+	}
+	return inv.model
 }
 
 // Investigate executes BYO OpenAI-compatible Chat Completions RCA when an endpoint is configured,

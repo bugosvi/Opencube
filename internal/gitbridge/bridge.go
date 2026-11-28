@@ -54,6 +54,14 @@ func NewBridge(cfg Config) *Bridge {
 	return &Bridge{cfg: cfg}
 }
 
+func (b *Bridge) HasGitHubToken() bool {
+	return b != nil && strings.TrimSpace(b.cfg.GitHubToken) != ""
+}
+
+func (b *Bridge) HasGitLabToken() bool {
+	return b != nil && strings.TrimSpace(b.cfg.GitLabToken) != ""
+}
+
 func enforceBindingBoundary(binding *domain.GitBinding, proposal *domain.Proposal) error {
 	if binding == nil {
 		return errors.New("missing git binding for cluster")
@@ -823,23 +831,37 @@ func extractRepoPath(rawURL string) string {
 	if u == "" {
 		return ""
 	}
+	if strings.Contains(u, "://") {
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Path == "" {
+			return ""
+		}
+		if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return ""
+		}
+		p := strings.TrimSuffix(strings.TrimRight(parsed.Path, "/"), ".git")
+		return strings.Trim(p, "/")
+	}
 	u = strings.TrimSuffix(u, "/")
 	u = strings.TrimSuffix(u, ".git")
-	if strings.Contains(u, "://") {
-		if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
-			return strings.Trim(parsed.Path, "/")
-		}
-		return ""
-	}
 	// SCP-style SSH URL: e.g. git@github.com:owner/repo.git
 	if colon := strings.Index(u, ":"); colon > 0 {
 		hostPart := u[:colon]
 		pathPart := u[colon+1:]
-		if !strings.Contains(hostPart, "/") && pathPart != "" {
+		if !strings.Contains(hostPart, "/") && pathPart != "" && !strings.ContainsAny(pathPart, "?#") {
 			return strings.Trim(pathPart, "/")
 		}
 	}
 	return ""
+}
+
+func hasInvalidRepoSegments(parts []string) bool {
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func parseOwnerRepo(binding *domain.GitBinding) (string, string) {
@@ -851,10 +873,10 @@ func parseOwnerRepo(binding *domain.GitBinding) (string, string) {
 		return "", ""
 	}
 	parts := strings.Split(p, "/")
-	if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
-		return parts[len(parts)-2], parts[len(parts)-1]
+	if len(parts) != 2 || hasInvalidRepoSegments(parts) {
+		return "", ""
 	}
-	return "", ""
+	return parts[0], parts[1]
 }
 
 func parseGitLabProject(binding *domain.GitBinding) string {
@@ -862,8 +884,12 @@ func parseGitLabProject(binding *domain.GitBinding) string {
 		return binding.RepoOwner + "/" + binding.RepoName
 	}
 	p := extractRepoPath(binding.RepoURL)
-	if strings.Contains(p, "/") {
-		return p
+	if p == "" {
+		return ""
 	}
-	return ""
+	parts := strings.Split(p, "/")
+	if len(parts) < 2 || hasInvalidRepoSegments(parts) {
+		return ""
+	}
+	return strings.Join(parts, "/")
 }

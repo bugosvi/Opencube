@@ -17,11 +17,15 @@ import (
 const AgentStaleThreshold = 60 * time.Second
 
 var (
-	ErrNotFound              = errors.New("resource not found")
-	ErrSingleClusterLimit    = errors.New("hub is running in single-cluster mode and already manages a cluster")
-	ErrInvalidProposalState  = errors.New("proposal is not in proposed state")
-	ErrDuplicateApproval     = errors.New("operator has already approved this proposal")
-	ErrDuplicateOpenProposal = errors.New("an open proposal already exists for this workload and action")
+	ErrNotFound               = errors.New("resource not found")
+	ErrSingleClusterLimit     = errors.New("hub is running in single-cluster mode and already manages a cluster")
+	ErrTenantClusterQuota     = errors.New("tenant has reached its max_clusters quota")
+	ErrDefaultTenantProtected = errors.New("default tenant cannot be deleted")
+	ErrTenantHasResources     = errors.New("cannot delete tenant while clusters are still assigned to it")
+	ErrInvalidProposalState    = errors.New("proposal is not in proposed state")
+	ErrDuplicateApproval       = errors.New("operator has already approved this proposal")
+	ErrDuplicateOpenProposal   = errors.New("an open proposal already exists for this workload and action")
+	ErrPolicyOwnershipConflict = errors.New("policy ownership conflict: forbidden cross-tenant or platform-global policy modification")
 )
 
 type Store struct {
@@ -70,14 +74,27 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
+CREATE TABLE IF NOT EXISTS tenants (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	slug TEXT NOT NULL UNIQUE,
+	global_policy_repo_url TEXT NOT NULL DEFAULT '',
+	allowed_git_orgs_json TEXT NOT NULL DEFAULT '[]',
+	max_clusters INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS clusters (
 	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
 	name TEXT NOT NULL UNIQUE,
 	distribution TEXT NOT NULL,
 	environment TEXT NOT NULL,
 	api_server_url TEXT NOT NULL DEFAULT '',
 	labels_json TEXT NOT NULL DEFAULT '{}',
 	onboarding_path TEXT NOT NULL DEFAULT 'import',
+	rancher_cluster_id TEXT NOT NULL DEFAULT '',
+	rancher_ui_url TEXT NOT NULL DEFAULT '',
 	monitoring_url TEXT NOT NULL DEFAULT '',
 	prometheus_url TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'pending-agent',
@@ -118,6 +135,7 @@ CREATE TABLE IF NOT EXISTS argo_bindings (
 
 CREATE TABLE IF NOT EXISTS policies (
 	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
 	name TEXT NOT NULL UNIQUE,
 	description TEXT NOT NULL DEFAULT '',
 	scope TEXT NOT NULL,
@@ -137,6 +155,7 @@ CREATE TABLE IF NOT EXISTS agent_statuses (
 	agent_id TEXT NOT NULL,
 	version TEXT NOT NULL,
 	service_account TEXT NOT NULL,
+	spiffe_id TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	k8s_version TEXT NOT NULL DEFAULT '',
 	node_count INTEGER NOT NULL DEFAULT 0,
@@ -182,7 +201,10 @@ CREATE TABLE IF NOT EXISTS incidents (
 
 CREATE TABLE IF NOT EXISTS proposals (
 	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
 	cluster_id TEXT NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+	coordination_id TEXT NOT NULL DEFAULT '',
+	is_canary INTEGER NOT NULL DEFAULT 0,
 	incident_id TEXT NOT NULL,
 	signal_id TEXT NOT NULL,
 	rule_id TEXT NOT NULL,
@@ -237,6 +259,7 @@ CREATE TABLE IF NOT EXISTS sidecar_bindings (
 CREATE TABLE IF NOT EXISTS audit_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
 	timestamp TEXT NOT NULL,
 	actor_id TEXT NOT NULL,
 	actor_type TEXT NOT NULL,
@@ -267,8 +290,8 @@ END;
 	if err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Idempotent V1 -> V2 column upgrades verified via PRAGMA table_info.
-	v2Columns := []struct {
+	// Idempotent V1 -> V2 -> V3 column upgrades verified via PRAGMA table_info.
+	upgradedColumns := []struct {
 		table  string
 		column string
 		def    string
@@ -278,23 +301,47 @@ END;
 		{"proposals", "rca_summary", "TEXT NOT NULL DEFAULT ''"},
 		{"incidents", "rca_json", "TEXT NOT NULL DEFAULT ''"},
 		{"clusters", "capi_spec_json", "TEXT NOT NULL DEFAULT ''"},
+		{"clusters", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
+		{"clusters", "rancher_cluster_id", "TEXT NOT NULL DEFAULT ''"},
+		{"clusters", "rancher_ui_url", "TEXT NOT NULL DEFAULT ''"},
+		{"policies", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
+		{"agent_statuses", "spiffe_id", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
+		{"proposals", "coordination_id", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "is_canary", "INTEGER NOT NULL DEFAULT 0"},
+		{"audit_events", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
 	}
-	for _, col := range v2Columns {
+	for _, col := range upgradedColumns {
 		if err := s.ensureColumn(col.table, col.column, col.def); err != nil {
 			return err
 		}
 	}
 
+	if _, err := s.db.Exec(`
+		INSERT INTO tenants (id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at)
+		VALUES (?, ?, ?, '', '[]', 0, ?)
+		ON CONFLICT(id) DO NOTHING
+	`, domain.DefaultTenantID, "Default Platform Tenant", domain.DefaultTenantID, fmtTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("seed default tenant: %w", err)
+	}
+
 	indexes := []string{
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_open_unique ON proposals(cluster_id, namespace, resource_name, action) WHERE status IN ('proposed', 'merging')`,
+		`CREATE INDEX IF NOT EXISTS idx_clusters_tenant_id ON clusters(tenant_id)`,
+		`DROP INDEX IF EXISTS idx_clusters_rancher_id`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_clusters_rancher_id_unique ON clusters(rancher_cluster_id) WHERE rancher_cluster_id != ''`,
 		`CREATE INDEX IF NOT EXISTS idx_policies_cluster_id ON policies(cluster_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_policies_tenant_id ON policies(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_signals_cluster_workload ON signals(cluster_id, namespace, resource_name, observed_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_incidents_cluster_status ON incidents(cluster_id, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_cluster_status ON proposals(cluster_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_proposals_tenant_id ON proposals(tenant_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_proposals_coordination_id ON proposals(coordination_id) WHERE coordination_id != ''`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_autogit_cooldown ON proposals(cluster_id, namespace, resource_name, action, effect, status, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_sidecar_bindings_cluster ON sidecar_bindings(cluster_id, namespace, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_cluster_seq ON audit_events(cluster_id, seq DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_proposal_seq ON audit_events(proposal_id, seq DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_events_tenant_seq ON audit_events(tenant_id, seq DESC)`,
 	}
 	for _, idxStmt := range indexes {
 		if _, err := s.db.Exec(idxStmt); err != nil {
@@ -348,10 +395,134 @@ func parseTime(v string) time.Time {
 	return t
 }
 
+func normTenant(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return domain.DefaultTenantID
+	}
+	return id
+}
+
+func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = time.Now().UTC()
+	}
+	orgs := t.AllowedGitOrgs
+	if orgs == nil {
+		orgs = []string{}
+	}
+	orgsJSON, err := json.Marshal(orgs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO tenants (id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, t.ID, t.Name, t.Slug, t.GlobalPolicyRepoURL, string(orgsJSON), t.MaxClusters, fmtTime(t.CreatedAt))
+	return err
+}
+
+func scanTenant(scanner interface{ Scan(dest ...any) error }) (domain.Tenant, error) {
+	var t domain.Tenant
+	var orgsJSON, createdAt string
+	if err := scanner.Scan(&t.ID, &t.Name, &t.Slug, &t.GlobalPolicyRepoURL, &orgsJSON, &t.MaxClusters, &createdAt); err != nil {
+		return t, err
+	}
+	_ = json.Unmarshal([]byte(orgsJSON), &t.AllowedGitOrgs)
+	t.CreatedAt = parseTime(createdAt)
+	return t, nil
+}
+
+func (s *Store) GetTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
+	key := strings.ToLower(strings.TrimSpace(idOrSlug))
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
+		FROM tenants WHERE id = ? OR slug = ?
+	`, key, key)
+	t, err := scanTenant(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Store) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
+		FROM tenants ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Tenant
+	for rows.Next() {
+		t, err := scanTenant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteTenant(ctx context.Context, idOrSlug string) (*domain.Tenant, error) {
+	key := strings.ToLower(strings.TrimSpace(idOrSlug))
+	if key == domain.DefaultTenantID {
+		return nil, ErrDefaultTenantProtected
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+		SELECT id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at
+		FROM tenants WHERE id = ? OR slug = ?
+	`, key, key)
+	t, err := scanTenant(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if t.ID == domain.DefaultTenantID || t.Slug == domain.DefaultTenantID {
+		return nil, ErrDefaultTenantProtected
+	}
+
+	var clusterCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, t.ID).Scan(&clusterCount); err != nil {
+		return nil, err
+	}
+	if clusterCount > 0 {
+		return nil, ErrTenantHasResources
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM policies WHERE tenant_id = ?`, t.ID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tenants WHERE id = ?`, t.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
 func (s *Store) CreateCluster(ctx context.Context, c *domain.Cluster) error {
 	if c.ID == "" {
 		c.ID = NewID("cls")
 	}
+	c.TenantID = normTenant(c.TenantID)
 	now := time.Now().UTC()
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = now
@@ -373,9 +544,9 @@ func (s *Store) CreateCluster(ctx context.Context, c *domain.Cluster) error {
 		capiSpecJSON = string(raw)
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO clusters (id, name, distribution, environment, api_server_url, labels_json, onboarding_path, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, c.ID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt))
+		INSERT INTO clusters (id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.TenantID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.RancherClusterID, c.RancherUIURL, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt))
 	return err
 }
 
@@ -408,6 +579,24 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		}
 	}
 
+	c.TenantID = normTenant(c.TenantID)
+	var maxClusters int
+	if err := tx.QueryRowContext(ctx, `SELECT max_clusters FROM tenants WHERE id = ?`, c.TenantID).Scan(&maxClusters); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: tenant %q", ErrNotFound, c.TenantID)
+		}
+		return err
+	}
+	if maxClusters > 0 {
+		var tenantCnt int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, c.TenantID).Scan(&tenantCnt); err != nil {
+			return err
+		}
+		if tenantCnt >= maxClusters {
+			return ErrTenantClusterQuota
+		}
+	}
+
 	now := time.Now().UTC()
 	if c.ID == "" {
 		c.ID = NewID("cls")
@@ -432,9 +621,9 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		capiSpecJSON = string(raw)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO clusters (id, name, distribution, environment, api_server_url, labels_json, onboarding_path, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, c.ID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt)); err != nil {
+		INSERT INTO clusters (id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, c.ID, c.TenantID, c.Name, c.Distribution, c.Environment, c.APIServerURL, string(labelsJSON), c.OnboardingPath, c.RancherClusterID, c.RancherUIURL, c.MonitoringURL, c.PrometheusURL, c.Status, capiSpecJSON, fmtTime(c.CreatedAt), fmtTime(c.UpdatedAt)); err != nil {
 		return err
 	}
 
@@ -499,6 +688,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		if defPol.ID == "" {
 			defPol.ID = NewID("pol")
 		}
+		defPol.TenantID = c.TenantID
 		defPol.ClusterID = c.ID
 		if defPol.CreatedAt.IsZero() {
 			defPol.CreatedAt = now
@@ -515,9 +705,17 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 		if err != nil {
 			return err
 		}
+		var existingOwner string
+		if err := tx.QueryRowContext(ctx, `SELECT tenant_id FROM policies WHERE name = ?`, defPol.Name).Scan(&existingOwner); err == nil {
+			if normTenant(existingOwner) != c.TenantID {
+				defPol.Name = fmt.Sprintf("%s-%s", defPol.Name, c.ID)
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO policies (id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO policies (id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(name) DO UPDATE SET
 				description = excluded.description,
 				scope = excluded.scope,
@@ -529,7 +727,7 @@ func (s *Store) ImportClusterTx(ctx context.Context, singleClusterMode bool, c *
 				constraints_json = excluded.constraints_json,
 				escalation = excluded.escalation,
 				updated_at = excluded.updated_at
-		`, defPol.ID, defPol.Name, defPol.Description, string(defPol.Scope), defPol.ClusterID, defPol.Namespace, defPol.Priority, string(matchJSON), string(defPol.Effect), string(constraintsJSON), defPol.Escalation, fmtTime(defPol.CreatedAt), fmtTime(defPol.UpdatedAt)); err != nil {
+		`, defPol.ID, defPol.TenantID, defPol.Name, defPol.Description, string(defPol.Scope), defPol.ClusterID, defPol.Namespace, defPol.Priority, string(matchJSON), string(defPol.Effect), string(constraintsJSON), defPol.Escalation, fmtTime(defPol.CreatedAt), fmtTime(defPol.UpdatedAt)); err != nil {
 			return err
 		}
 	}
@@ -560,17 +758,18 @@ func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 
 func (s *Store) GetCluster(ctx context.Context, idOrName string) (*domain.Cluster, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, distribution, environment, api_server_url, labels_json, onboarding_path, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
+		SELECT id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
 		FROM clusters WHERE id = ? OR name = ?
 	`, idOrName, idOrName)
 	var c domain.Cluster
 	var labelsJSON, capiSpecJSON, createdAt, updatedAt string
-	if err := row.Scan(&c.ID, &c.Name, &c.Distribution, &c.Environment, &c.APIServerURL, &labelsJSON, &c.OnboardingPath, &c.MonitoringURL, &c.PrometheusURL, &c.Status, &capiSpecJSON, &createdAt, &updatedAt); err != nil {
+	if err := row.Scan(&c.ID, &c.TenantID, &c.Name, &c.Distribution, &c.Environment, &c.APIServerURL, &labelsJSON, &c.OnboardingPath, &c.RancherClusterID, &c.RancherUIURL, &c.MonitoringURL, &c.PrometheusURL, &c.Status, &capiSpecJSON, &createdAt, &updatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	c.TenantID = normTenant(c.TenantID)
 	_ = json.Unmarshal([]byte(labelsJSON), &c.Labels)
 	if strings.TrimSpace(capiSpecJSON) != "" && capiSpecJSON != "null" {
 		var cs domain.CAPIClusterSpec
@@ -594,10 +793,21 @@ func (s *Store) GetCluster(ctx context.Context, idOrName string) (*domain.Cluste
 }
 
 func (s *Store) ListClusters(ctx context.Context) ([]domain.Cluster, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, distribution, environment, api_server_url, labels_json, onboarding_path, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
-		FROM clusters ORDER BY created_at ASC
-	`)
+	return s.ListClustersByTenant(ctx, "")
+}
+
+func (s *Store) ListClustersByTenant(ctx context.Context, tenantID string) ([]domain.Cluster, error) {
+	query := `
+		SELECT id, tenant_id, name, distribution, environment, api_server_url, labels_json, onboarding_path, rancher_cluster_id, rancher_ui_url, monitoring_url, prometheus_url, status, capi_spec_json, created_at, updated_at
+		FROM clusters
+	`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` WHERE tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	query += ` ORDER BY created_at ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -607,9 +817,10 @@ func (s *Store) ListClusters(ctx context.Context) ([]domain.Cluster, error) {
 	for rows.Next() {
 		var c domain.Cluster
 		var labelsJSON, capiSpecJSON, createdAt, updatedAt string
-		if err := rows.Scan(&c.ID, &c.Name, &c.Distribution, &c.Environment, &c.APIServerURL, &labelsJSON, &c.OnboardingPath, &c.MonitoringURL, &c.PrometheusURL, &c.Status, &capiSpecJSON, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.TenantID, &c.Name, &c.Distribution, &c.Environment, &c.APIServerURL, &labelsJSON, &c.OnboardingPath, &c.RancherClusterID, &c.RancherUIURL, &c.MonitoringURL, &c.PrometheusURL, &c.Status, &capiSpecJSON, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
+		c.TenantID = normTenant(c.TenantID)
 		_ = json.Unmarshal([]byte(labelsJSON), &c.Labels)
 		if strings.TrimSpace(capiSpecJSON) != "" && capiSpecJSON != "null" {
 			var cs domain.CAPIClusterSpec
@@ -683,10 +894,21 @@ func (s *Store) GetGitBindingByCluster(ctx context.Context, clusterID string) (*
 }
 
 func (s *Store) ListGitBindings(ctx context.Context) ([]domain.GitBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, cluster_id, provider, topology, repo_url, repo_owner, repo_name, local_path, base_branch, manifest_root, policy_repo_url, app_identity, created_at
-		FROM git_bindings ORDER BY created_at ASC
-	`)
+	return s.ListGitBindingsByTenant(ctx, "")
+}
+
+func (s *Store) ListGitBindingsByTenant(ctx context.Context, tenantID string) ([]domain.GitBinding, error) {
+	query := `
+		SELECT gb.id, gb.cluster_id, gb.provider, gb.topology, gb.repo_url, gb.repo_owner, gb.repo_name, gb.local_path, gb.base_branch, gb.manifest_root, gb.policy_repo_url, gb.app_identity, gb.created_at
+		FROM git_bindings gb
+	`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = gb.cluster_id WHERE c.tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	query += ` ORDER BY gb.created_at ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -752,10 +974,21 @@ func (s *Store) GetArgoBindingByCluster(ctx context.Context, clusterID string) (
 }
 
 func (s *Store) ListArgoBindings(ctx context.Context) ([]domain.ArgoBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, cluster_id, mode, server_url, application_name, app_project, sync_status, health_status, last_synced_rev, argo_ui_url, updated_at
-		FROM argo_bindings ORDER BY updated_at DESC
-	`)
+	return s.ListArgoBindingsByTenant(ctx, "")
+}
+
+func (s *Store) ListArgoBindingsByTenant(ctx context.Context, tenantID string) ([]domain.ArgoBinding, error) {
+	query := `
+		SELECT ab.id, ab.cluster_id, ab.mode, ab.server_url, ab.application_name, ab.app_project, ab.sync_status, ab.health_status, ab.last_synced_rev, ab.argo_ui_url, ab.updated_at
+		FROM argo_bindings ab
+	`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = ab.cluster_id WHERE c.tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	query += ` ORDER BY ab.updated_at DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -773,10 +1006,22 @@ func (s *Store) ListArgoBindings(ctx context.Context) ([]domain.ArgoBinding, err
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertPolicy(ctx context.Context, p *domain.GuardrailPolicy) error {
-	if p.ID == "" {
-		p.ID = NewID("pol")
+// UpsertPolicyChecked atomically checks ownership of BOTH p.ID and p.Name inside a transaction
+// before inserting or updating, preventing cross-tenant overwrites and unauthorized modification
+// of platform-global policies.
+func (s *Store) UpsertPolicyChecked(ctx context.Context, p *domain.GuardrailPolicy, actorTenantID string, isAdmin bool) error {
+	p.TenantID = normTenant(p.TenantID)
+	actorTID := normTenant(actorTenantID)
+
+	if !isAdmin {
+		if p.TenantID != actorTID {
+			return fmt.Errorf("%w: cannot write policy in tenant %q as tenant %q", ErrPolicyOwnershipConflict, p.TenantID, actorTID)
+		}
+		if p.Scope == domain.PolicyScopeGlobal && p.TenantID == domain.DefaultTenantID {
+			return fmt.Errorf("%w: only platform admins may create or modify platform-global policies in the default tenant", ErrPolicyOwnershipConflict)
+		}
 	}
+
 	now := time.Now().UTC()
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
@@ -793,60 +1038,201 @@ func (s *Store) UpsertPolicy(ctx context.Context, p *domain.GuardrailPolicy) err
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO policies (id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET
-			description = excluded.description,
-			scope = excluded.scope,
-			cluster_id = excluded.cluster_id,
-			namespace = excluded.namespace,
-			priority = excluded.priority,
-			match_json = excluded.match_json,
-			effect = excluded.effect,
-			constraints_json = excluded.constraints_json,
-			escalation = excluded.escalation,
-			updated_at = excluded.updated_at
-	`, p.ID, p.Name, p.Description, string(p.Scope), p.ClusterID, p.Namespace, p.Priority, string(matchJSON), string(p.Effect), string(constraintsJSON), p.Escalation, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt))
+
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if existing, err := s.GetPolicy(ctx, p.Name); err == nil {
-		*p = *existing
+	defer func() { _ = tx.Rollback() }()
+
+	type existingPolicyMeta struct {
+		id       string
+		tenantID string
+		name     string
+		scope    domain.PolicyScope
 	}
+
+	lookupMeta := func(col, val string) (*existingPolicyMeta, error) {
+		var m existingPolicyMeta
+		var scopeStr string
+		q := fmt.Sprintf(`SELECT id, tenant_id, name, scope FROM policies WHERE %s = ?`, col)
+		err := tx.QueryRowContext(ctx, q, val).Scan(&m.id, &m.tenantID, &m.name, &scopeStr)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		m.tenantID = normTenant(m.tenantID)
+		m.scope = domain.PolicyScope(scopeStr)
+		return &m, nil
+	}
+
+	checkOwnership := func(existing *existingPolicyMeta) error {
+		if existing == nil {
+			return nil
+		}
+		if !isAdmin {
+			if existing.tenantID != actorTID {
+				return fmt.Errorf("%w: policy %q belongs to another tenant", ErrPolicyOwnershipConflict, existing.name)
+			}
+			if existing.scope == domain.PolicyScopeGlobal && existing.tenantID == domain.DefaultTenantID {
+				return fmt.Errorf("%w: only platform admins may modify platform-global policy %q", ErrPolicyOwnershipConflict, existing.name)
+			}
+		}
+		if existing.tenantID != p.TenantID {
+			return fmt.Errorf("%w: policy %q belongs to tenant %q and cannot be reassigned to %q", ErrPolicyOwnershipConflict, existing.name, existing.tenantID, p.TenantID)
+		}
+		return nil
+	}
+
+	var byID, byName *existingPolicyMeta
+	if strings.TrimSpace(p.ID) != "" {
+		byID, err = lookupMeta("id", p.ID)
+		if err != nil {
+			return err
+		}
+		if err := checkOwnership(byID); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(p.Name) != "" {
+		byName, err = lookupMeta("name", p.Name)
+		if err != nil {
+			return err
+		}
+		if err := checkOwnership(byName); err != nil {
+			return err
+		}
+	}
+
+	var targetID string
+	switch {
+	case byID != nil:
+		if byName != nil && byName.id != byID.id {
+			return fmt.Errorf("%w: policy name %q is already owned by another policy (%s)", ErrPolicyOwnershipConflict, p.Name, byName.id)
+		}
+		targetID = byID.id
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE policies SET
+				name = ?,
+				description = ?,
+				scope = ?,
+				cluster_id = ?,
+				namespace = ?,
+				priority = ?,
+				match_json = ?,
+				effect = ?,
+				constraints_json = ?,
+				escalation = ?,
+				updated_at = ?
+			WHERE id = ? AND tenant_id = ?
+		`, p.Name, p.Description, string(p.Scope), p.ClusterID, p.Namespace, p.Priority, string(matchJSON), string(p.Effect), string(constraintsJSON), p.Escalation, fmtTime(p.UpdatedAt), targetID, p.TenantID); err != nil {
+			return err
+		}
+	case byName != nil:
+		targetID = byName.id
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE policies SET
+				description = ?,
+				scope = ?,
+				cluster_id = ?,
+				namespace = ?,
+				priority = ?,
+				match_json = ?,
+				effect = ?,
+				constraints_json = ?,
+				escalation = ?,
+				updated_at = ?
+			WHERE id = ? AND tenant_id = ?
+		`, p.Description, string(p.Scope), p.ClusterID, p.Namespace, p.Priority, string(matchJSON), string(p.Effect), string(constraintsJSON), p.Escalation, fmtTime(p.UpdatedAt), targetID, p.TenantID); err != nil {
+			return err
+		}
+	default:
+		if strings.TrimSpace(p.ID) == "" {
+			p.ID = NewID("pol")
+		}
+		targetID = p.ID
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO policies (id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, targetID, p.TenantID, p.Name, p.Description, string(p.Scope), p.ClusterID, p.Namespace, p.Priority, string(matchJSON), string(p.Effect), string(constraintsJSON), p.Escalation, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt)); err != nil {
+			return err
+		}
+	}
+
+	row := tx.QueryRowContext(ctx, `
+		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
+		FROM policies WHERE id = ?
+	`, targetID)
+	saved, err := scanPolicyRow(row)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*p = saved
 	return nil
 }
 
-func (s *Store) GetPolicy(ctx context.Context, idOrName string) (*domain.GuardrailPolicy, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
-		FROM policies WHERE id = ? OR name = ?
-	`, idOrName, idOrName)
+func (s *Store) UpsertPolicy(ctx context.Context, p *domain.GuardrailPolicy) error {
+	return s.UpsertPolicyChecked(ctx, p, normTenant(p.TenantID), true)
+}
+
+func scanPolicyRow(scanner interface{ Scan(dest ...any) error }) (domain.GuardrailPolicy, error) {
 	var p domain.GuardrailPolicy
 	var scope, effect, matchJSON, constraintsJSON, createdAt, updatedAt string
-	if err := row.Scan(&p.ID, &p.Name, &p.Description, &scope, &p.ClusterID, &p.Namespace, &p.Priority, &matchJSON, &effect, &constraintsJSON, &p.Escalation, &createdAt, &updatedAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
+	if err := scanner.Scan(&p.ID, &p.TenantID, &p.Name, &p.Description, &scope, &p.ClusterID, &p.Namespace, &p.Priority, &matchJSON, &effect, &constraintsJSON, &p.Escalation, &createdAt, &updatedAt); err != nil {
+		return p, err
 	}
+	p.TenantID = normTenant(p.TenantID)
 	p.Scope = domain.PolicyScope(scope)
 	p.Effect = domain.PolicyEffect(effect)
 	_ = json.Unmarshal([]byte(matchJSON), &p.Match)
 	_ = json.Unmarshal([]byte(constraintsJSON), &p.Constraints)
 	p.CreatedAt = parseTime(createdAt)
 	p.UpdatedAt = parseTime(updatedAt)
+	return p, nil
+}
+
+func (s *Store) GetPolicy(ctx context.Context, idOrName string) (*domain.GuardrailPolicy, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
+		FROM policies WHERE id = ? OR name = ?
+	`, idOrName, idOrName)
+	p, err := scanPolicyRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
 	return &p, nil
 }
 
 func (s *Store) ListPolicies(ctx context.Context, clusterID string) ([]domain.GuardrailPolicy, error) {
+	return s.ListPoliciesByTenant(ctx, "", clusterID, false)
+}
+
+func (s *Store) ListPoliciesByTenant(ctx context.Context, tenantID, clusterID string, includeGlobalDefault bool) ([]domain.GuardrailPolicy, error) {
 	query := `
-		SELECT id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
-		FROM policies
+		SELECT id, tenant_id, name, description, scope, cluster_id, namespace, priority, match_json, effect, constraints_json, escalation, created_at, updated_at
+		FROM policies WHERE 1=1
 	`
 	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		tid := normTenant(tenantID)
+		if includeGlobalDefault {
+			query += ` AND (tenant_id = ? OR (scope = 'global' AND tenant_id = ?))`
+			args = append(args, tid, domain.DefaultTenantID)
+		} else {
+			query += ` AND tenant_id = ?`
+			args = append(args, tid)
+		}
+	}
 	if clusterID != "" {
-		query += ` WHERE cluster_id = '' OR cluster_id = ?`
+		query += ` AND (cluster_id = '' OR cluster_id = ?)`
 		args = append(args, clusterID)
 	}
 	query += ` ORDER BY priority DESC, created_at ASC`
@@ -858,20 +1244,19 @@ func (s *Store) ListPolicies(ctx context.Context, clusterID string) ([]domain.Gu
 	defer rows.Close()
 	var out []domain.GuardrailPolicy
 	for rows.Next() {
-		var p domain.GuardrailPolicy
-		var scope, effect, matchJSON, constraintsJSON, createdAt, updatedAt string
-		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &scope, &p.ClusterID, &p.Namespace, &p.Priority, &matchJSON, &effect, &constraintsJSON, &p.Escalation, &createdAt, &updatedAt); err != nil {
+		p, err := scanPolicyRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		p.Scope = domain.PolicyScope(scope)
-		p.Effect = domain.PolicyEffect(effect)
-		_ = json.Unmarshal([]byte(matchJSON), &p.Match)
-		_ = json.Unmarshal([]byte(constraintsJSON), &p.Constraints)
-		p.CreatedAt = parseTime(createdAt)
-		p.UpdatedAt = parseTime(updatedAt)
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// ListPoliciesForCluster returns policies governing target cluster evaluation:
+// policies owned by the cluster's tenant (matching cluster_id or tenant-wide) plus platform-global policies in 'default'.
+func (s *Store) ListPoliciesForCluster(ctx context.Context, tenantID, clusterID string) ([]domain.GuardrailPolicy, error) {
+	return s.ListPoliciesByTenant(ctx, normTenant(tenantID), clusterID, true)
 }
 
 func (s *Store) DeletePolicy(ctx context.Context, idOrName string) error {
@@ -898,18 +1283,19 @@ func (s *Store) UpsertAgentStatus(ctx context.Context, as *domain.AgentStatus) e
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO agent_statuses (cluster_id, agent_id, version, service_account, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO agent_statuses (cluster_id, agent_id, version, service_account, spiffe_id, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(cluster_id) DO UPDATE SET
 			agent_id = excluded.agent_id,
 			version = excluded.version,
 			service_account = excluded.service_account,
+			spiffe_id = excluded.spiffe_id,
 			status = excluded.status,
 			k8s_version = excluded.k8s_version,
 			node_count = excluded.node_count,
 			watched_signals_json = excluded.watched_signals_json,
 			last_heartbeat_at = excluded.last_heartbeat_at
-	`, as.ClusterID, as.AgentID, as.Version, as.ServiceAccount, as.Status, as.K8sVersion, as.NodeCount, string(watchedJSON), fmtTime(as.LastHeartbeatAt))
+	`, as.ClusterID, as.AgentID, as.Version, as.ServiceAccount, as.SPIFFEID, as.Status, as.K8sVersion, as.NodeCount, string(watchedJSON), fmtTime(as.LastHeartbeatAt))
 	if err != nil {
 		return err
 	}
@@ -924,12 +1310,12 @@ func applyAgentStaleness(as *domain.AgentStatus, now time.Time) {
 
 func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.AgentStatus, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT cluster_id, agent_id, version, service_account, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at
+		SELECT cluster_id, agent_id, version, service_account, spiffe_id, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at
 		FROM agent_statuses WHERE cluster_id = ?
 	`, clusterID)
 	var as domain.AgentStatus
 	var watchedJSON, hb string
-	if err := row.Scan(&as.ClusterID, &as.AgentID, &as.Version, &as.ServiceAccount, &as.Status, &as.K8sVersion, &as.NodeCount, &watchedJSON, &hb); err != nil {
+	if err := row.Scan(&as.ClusterID, &as.AgentID, &as.Version, &as.ServiceAccount, &as.SPIFFEID, &as.Status, &as.K8sVersion, &as.NodeCount, &watchedJSON, &hb); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -942,10 +1328,21 @@ func (s *Store) GetAgentStatus(ctx context.Context, clusterID string) (*domain.A
 }
 
 func (s *Store) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT cluster_id, agent_id, version, service_account, status, k8s_version, node_count, watched_signals_json, last_heartbeat_at
-		FROM agent_statuses ORDER BY last_heartbeat_at DESC
-	`)
+	return s.ListAgentStatusesByTenant(ctx, "")
+}
+
+func (s *Store) ListAgentStatusesByTenant(ctx context.Context, tenantID string) ([]domain.AgentStatus, error) {
+	query := `
+		SELECT a.cluster_id, a.agent_id, a.version, a.service_account, a.spiffe_id, a.status, a.k8s_version, a.node_count, a.watched_signals_json, a.last_heartbeat_at
+		FROM agent_statuses a
+	`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = a.cluster_id WHERE c.tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	query += ` ORDER BY a.last_heartbeat_at DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -955,7 +1352,7 @@ func (s *Store) ListAgentStatuses(ctx context.Context) ([]domain.AgentStatus, er
 	for rows.Next() {
 		var as domain.AgentStatus
 		var watchedJSON, hb string
-		if err := rows.Scan(&as.ClusterID, &as.AgentID, &as.Version, &as.ServiceAccount, &as.Status, &as.K8sVersion, &as.NodeCount, &watchedJSON, &hb); err != nil {
+		if err := rows.Scan(&as.ClusterID, &as.AgentID, &as.Version, &as.ServiceAccount, &as.SPIFFEID, &as.Status, &as.K8sVersion, &as.NodeCount, &watchedJSON, &hb); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(watchedJSON), &as.WatchedSignals)
@@ -983,16 +1380,29 @@ func (s *Store) CreateSignal(ctx context.Context, sig *domain.Signal) error {
 }
 
 func (s *Store) ListSignals(ctx context.Context, clusterID string) ([]domain.Signal, error) {
+	return s.ListSignalsByTenant(ctx, "", clusterID)
+}
+
+func (s *Store) ListSignalsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Signal, error) {
 	query := `
-		SELECT id, cluster_id, source, type, severity, namespace, kind, resource_name, container_name, message, metrics_json, labels_json, monitoring_url, actor_id, observed_at
-		FROM signals
+		SELECT sg.id, sg.cluster_id, sg.source, sg.type, sg.severity, sg.namespace, sg.kind, sg.resource_name, sg.container_name, sg.message, sg.metrics_json, sg.labels_json, sg.monitoring_url, sg.actor_id, sg.observed_at
+		FROM signals sg
 	`
 	var args []any
+	var conds []string
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = sg.cluster_id`
+		conds = append(conds, `c.tenant_id = ?`)
+		args = append(args, normTenant(tenantID))
+	}
 	if clusterID != "" {
-		query += ` WHERE cluster_id = ?`
+		conds = append(conds, `sg.cluster_id = ?`)
 		args = append(args, clusterID)
 	}
-	query += ` ORDER BY observed_at DESC LIMIT 200`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	query += ` ORDER BY sg.observed_at DESC LIMIT 200`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1135,16 +1545,29 @@ func (s *Store) UpdateIncidentProposalAndStatus(ctx context.Context, incidentID,
 }
 
 func (s *Store) ListIncidents(ctx context.Context, clusterID string) ([]domain.Incident, error) {
+	return s.ListIncidentsByTenant(ctx, "", clusterID)
+}
+
+func (s *Store) ListIncidentsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Incident, error) {
 	query := `
-		SELECT id, cluster_id, namespace, resource_kind, resource_name, signal_type, severity, status, summary, signal_count, monitoring_url, proposal_id, rca_json, created_at, updated_at
-		FROM incidents
+		SELECT i.id, i.cluster_id, i.namespace, i.resource_kind, i.resource_name, i.signal_type, i.severity, i.status, i.summary, i.signal_count, i.monitoring_url, i.proposal_id, i.rca_json, i.created_at, i.updated_at
+		FROM incidents i
 	`
 	var args []any
+	var conds []string
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = i.cluster_id`
+		conds = append(conds, `c.tenant_id = ?`)
+		args = append(args, normTenant(tenantID))
+	}
 	if clusterID != "" {
-		query += ` WHERE cluster_id = ?`
+		conds = append(conds, `i.cluster_id = ?`)
 		args = append(args, clusterID)
 	}
-	query += ` ORDER BY updated_at DESC`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	query += ` ORDER BY i.updated_at DESC`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1200,6 +1623,7 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 	if p.ID == "" {
 		p.ID = NewID("prp")
 	}
+	p.TenantID = normTenant(p.TenantID)
 	now := time.Now().UTC()
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = now
@@ -1213,17 +1637,21 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 	if err != nil {
 		return err
 	}
+	isCanaryInt := 0
+	if p.IsCanary {
+		isCanaryInt = 1
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO proposals (
-			id, cluster_id, incident_id, signal_id, rule_id, action, title, rationale,
+			id, tenant_id, cluster_id, coordination_id, is_canary, incident_id, signal_id, rule_id, action, title, rationale,
 			namespace, resource_kind, resource_name, severity, replica_delta, confidence, rca_summary,
 			file_path, proposed_manifest, unified_diff,
 			policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 			status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
 			monitoring_url, argo_ui_url, actor_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		p.ID, p.ClusterID, p.IncidentID, p.SignalID, p.RuleID, p.Action, p.Title, p.Rationale,
+		p.ID, p.TenantID, p.ClusterID, p.CoordinationID, isCanaryInt, p.IncidentID, p.SignalID, p.RuleID, p.Action, p.Title, p.Rationale,
 		p.Namespace, p.ResourceKind, p.ResourceName, string(p.Severity), p.ReplicaDelta, p.Confidence, p.RCASummary,
 		p.FilePath, p.ProposedManifest, p.UnifiedDiff,
 		p.PolicyID, p.PolicyName, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(approvalsJSON),
@@ -1403,9 +1831,10 @@ func (s *Store) FindRecentAutoGitProposal(ctx context.Context, clusterID, namesp
 
 func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal, error) {
 	var p domain.Proposal
+	var isCanaryInt int
 	var sev, effect, approvalsJSON, status, createdAt, updatedAt string
 	err := scanner.Scan(
-		&p.ID, &p.ClusterID, &p.IncidentID, &p.SignalID, &p.RuleID, &p.Action, &p.Title, &p.Rationale,
+		&p.ID, &p.TenantID, &p.ClusterID, &p.CoordinationID, &isCanaryInt, &p.IncidentID, &p.SignalID, &p.RuleID, &p.Action, &p.Title, &p.Rationale,
 		&p.Namespace, &p.ResourceKind, &p.ResourceName, &sev, &p.ReplicaDelta, &p.Confidence, &p.RCASummary,
 		&p.FilePath, &p.ProposedManifest, &p.UnifiedDiff,
 		&p.PolicyID, &p.PolicyName, &effect, &p.DecisionReason, &p.RequiredReviewers, &approvalsJSON,
@@ -1415,6 +1844,8 @@ func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal
 	if err != nil {
 		return p, err
 	}
+	p.TenantID = normTenant(p.TenantID)
+	p.IsCanary = isCanaryInt != 0
 	p.Severity = domain.Severity(sev)
 	p.Effect = domain.PolicyEffect(effect)
 	_ = json.Unmarshal([]byte(approvalsJSON), &p.Approvals)
@@ -1425,7 +1856,7 @@ func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal
 }
 
 const proposalColumns = `
-	id, cluster_id, incident_id, signal_id, rule_id, action, title, rationale,
+	id, tenant_id, cluster_id, coordination_id, is_canary, incident_id, signal_id, rule_id, action, title, rationale,
 	namespace, resource_kind, resource_name, severity, replica_delta, confidence, rca_summary,
 	file_path, proposed_manifest, unified_diff,
 	policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
@@ -1446,8 +1877,16 @@ func (s *Store) GetProposal(ctx context.Context, id string) (*domain.Proposal, e
 }
 
 func (s *Store) ListProposals(ctx context.Context, clusterID, status string) ([]domain.Proposal, error) {
+	return s.ListProposalsByTenant(ctx, "", clusterID, status)
+}
+
+func (s *Store) ListProposalsByTenant(ctx context.Context, tenantID, clusterID, status string) ([]domain.Proposal, error) {
 	query := `SELECT ` + proposalColumns + ` FROM proposals WHERE 1=1`
 	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
 	if clusterID != "" {
 		query += ` AND cluster_id = ?`
 		args = append(args, clusterID)
@@ -1473,21 +1912,47 @@ func (s *Store) ListProposals(ctx context.Context, clusterID, status string) ([]
 	return out, rows.Err()
 }
 
+func (s *Store) ListProposalsByCoordinationID(ctx context.Context, coordinationID string) ([]domain.Proposal, error) {
+	cid := strings.TrimSpace(coordinationID)
+	if cid == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE coordination_id = ? ORDER BY is_canary DESC, created_at ASC`, cid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Proposal
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) AppendAuditEvent(ctx context.Context, ev *domain.AuditEvent) error {
 	if ev.ID == "" {
 		ev.ID = NewID("aud")
 	}
+	ev.TenantID = normTenant(ev.TenantID)
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO audit_events (id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, ev.ID, fmtTime(ev.Timestamp), ev.ActorID, ev.ActorType, ev.EventType, ev.ClusterID, ev.ProposalID, ev.PolicyID, string(ev.Effect), ev.Evidence, ev.GitRef, ev.PRURL, ev.ArgoSyncResult)
+		INSERT INTO audit_events (id, tenant_id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, ev.ID, ev.TenantID, fmtTime(ev.Timestamp), ev.ActorID, ev.ActorType, ev.EventType, ev.ClusterID, ev.ProposalID, ev.PolicyID, string(ev.Effect), ev.Evidence, ev.GitRef, ev.PRURL, ev.ArgoSyncResult)
 	return err
 }
 
 func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
+	return s.ListAuditEventsByTenant(ctx, "", clusterID, proposalID, limit, beforeSeq)
+}
+
+func (s *Store) ListAuditEventsByTenant(ctx context.Context, tenantID, clusterID, proposalID string, limit int, beforeSeq int64) ([]domain.AuditEvent, error) {
 	if limit <= 0 {
 		limit = 500
 	}
@@ -1495,10 +1960,14 @@ func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID strin
 		limit = 1000
 	}
 	query := `
-		SELECT seq, id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result
+		SELECT seq, id, tenant_id, timestamp, actor_id, actor_type, event_type, cluster_id, proposal_id, policy_id, effect, evidence, git_ref, pr_url, argo_sync_result
 		FROM audit_events WHERE 1=1
 	`
 	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
 	if clusterID != "" {
 		query += ` AND cluster_id = ?`
 		args = append(args, clusterID)
@@ -1522,9 +1991,10 @@ func (s *Store) ListAuditEvents(ctx context.Context, clusterID, proposalID strin
 	for rows.Next() {
 		var ev domain.AuditEvent
 		var ts, eff string
-		if err := rows.Scan(&ev.Seq, &ev.ID, &ts, &ev.ActorID, &ev.ActorType, &ev.EventType, &ev.ClusterID, &ev.ProposalID, &ev.PolicyID, &eff, &ev.Evidence, &ev.GitRef, &ev.PRURL, &ev.ArgoSyncResult); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.TenantID, &ts, &ev.ActorID, &ev.ActorType, &ev.EventType, &ev.ClusterID, &ev.ProposalID, &ev.PolicyID, &eff, &ev.Evidence, &ev.GitRef, &ev.PRURL, &ev.ArgoSyncResult); err != nil {
 			return nil, err
 		}
+		ev.TenantID = normTenant(ev.TenantID)
 		ev.Timestamp = parseTime(ts)
 		ev.Effect = domain.PolicyEffect(eff)
 		out = append(out, ev)
@@ -1599,16 +2069,29 @@ func (s *Store) GetSidecarBinding(ctx context.Context, id string) (*domain.Sidec
 }
 
 func (s *Store) ListSidecarBindings(ctx context.Context, clusterID string) ([]domain.SidecarBinding, error) {
+	return s.ListSidecarBindingsByTenant(ctx, "", clusterID)
+}
+
+func (s *Store) ListSidecarBindingsByTenant(ctx context.Context, tenantID, clusterID string) ([]domain.SidecarBinding, error) {
 	query := `
-		SELECT id, cluster_id, namespace, workload_kind, workload_name, enabled, metrics_port, log_tail_lines, service_account, created_at, updated_at
-		FROM sidecar_bindings
+		SELECT sb.id, sb.cluster_id, sb.namespace, sb.workload_kind, sb.workload_name, sb.enabled, sb.metrics_port, sb.log_tail_lines, sb.service_account, sb.created_at, sb.updated_at
+		FROM sidecar_bindings sb
 	`
 	var args []any
+	var conds []string
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` JOIN clusters c ON c.id = sb.cluster_id`
+		conds = append(conds, `c.tenant_id = ?`)
+		args = append(args, normTenant(tenantID))
+	}
 	if clusterID != "" {
-		query += ` WHERE cluster_id = ?`
+		conds = append(conds, `sb.cluster_id = ?`)
 		args = append(args, clusterID)
 	}
-	query += ` ORDER BY updated_at DESC`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	query += ` ORDER BY sb.updated_at DESC`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1639,25 +2122,100 @@ func (s *Store) DisableSidecarBinding(ctx context.Context, id string) (*domain.S
 }
 
 func (s *Store) ComputeOverview(ctx context.Context, mode domain.HubMode, version string) (*domain.HubOverview, error) {
+	return s.ComputeOverviewForTenant(ctx, mode, version, "")
+}
+
+func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMode, version, tenantID string) (*domain.HubOverview, error) {
 	ov := &domain.HubOverview{
 		HubMode: mode,
 		Version: version,
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&ov.TotalClusters)
-	if agents, err := s.ListAgentStatuses(ctx); err == nil {
+	if strings.TrimSpace(tenantID) == "" {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tenants`).Scan(&ov.TotalTenants); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters`).Scan(&ov.TotalClusters); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE onboarding_path = 'rancher'`).Scan(&ov.RancherClusters); err != nil {
+			return nil, err
+		}
+		agents, err := s.ListAgentStatuses(ctx)
+		if err != nil {
+			return nil, err
+		}
 		for _, a := range agents {
 			if a.Status == "healthy" {
 				ov.HealthyAgents++
 			}
 		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings WHERE sync_status = 'Synced'`).Scan(&ov.SyncedClusters); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE status != 'resolved'`).Scan(&ov.OpenIncidents); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status IN ('proposed', 'merging')`).Scan(&ov.PendingProposals); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'denied'`).Scan(&ov.DeniedProposals); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'synced' OR status = 'approved'`).Scan(&ov.SyncedProposals); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies`).Scan(&ov.ActivePolicies); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sidecar_bindings WHERE enabled = 1`).Scan(&ov.EnabledSidecars); err != nil {
+			return nil, err
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events`).Scan(&ov.TotalAuditEvents); err != nil {
+			return nil, err
+		}
+		return ov, nil
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings WHERE sync_status = 'Synced'`).Scan(&ov.SyncedClusters)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE status != 'resolved'`).Scan(&ov.OpenIncidents)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status IN ('proposed', 'merging')`).Scan(&ov.PendingProposals)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'denied'`).Scan(&ov.DeniedProposals)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE status = 'synced' OR status = 'approved'`).Scan(&ov.SyncedProposals)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies`).Scan(&ov.ActivePolicies)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sidecar_bindings WHERE enabled = 1`).Scan(&ov.EnabledSidecars)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events`).Scan(&ov.TotalAuditEvents)
+
+	tid := normTenant(tenantID)
+	ov.TotalTenants = 1
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ?`, tid).Scan(&ov.TotalClusters); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM clusters WHERE tenant_id = ? AND onboarding_path = 'rancher'`, tid).Scan(&ov.RancherClusters); err != nil {
+		return nil, err
+	}
+	agents, err := s.ListAgentStatusesByTenant(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range agents {
+		if a.Status == "healthy" {
+			ov.HealthyAgents++
+		}
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM argo_bindings ab JOIN clusters c ON c.id = ab.cluster_id WHERE c.tenant_id = ? AND ab.sync_status = 'Synced'`, tid).Scan(&ov.SyncedClusters); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents i JOIN clusters c ON c.id = i.cluster_id WHERE c.tenant_id = ? AND i.status != 'resolved'`, tid).Scan(&ov.OpenIncidents); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status IN ('proposed', 'merging')`, tid).Scan(&ov.PendingProposals); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND status = 'denied'`, tid).Scan(&ov.DeniedProposals); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proposals WHERE tenant_id = ? AND (status = 'synced' OR status = 'approved')`, tid).Scan(&ov.SyncedProposals); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM policies WHERE tenant_id = ? OR (scope = 'global' AND tenant_id = ?)`, tid, domain.DefaultTenantID).Scan(&ov.ActivePolicies); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sidecar_bindings sb JOIN clusters c ON c.id = sb.cluster_id WHERE c.tenant_id = ? AND sb.enabled = 1`, tid).Scan(&ov.EnabledSidecars); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events WHERE tenant_id = ?`, tid).Scan(&ov.TotalAuditEvents); err != nil {
+		return nil, err
+	}
 	return ov, nil
 }

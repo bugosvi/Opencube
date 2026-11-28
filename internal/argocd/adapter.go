@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,6 +14,43 @@ import (
 	"github.com/bugosvi/Opencube/internal/domain"
 	"gopkg.in/yaml.v3"
 )
+
+var forbiddenMetadataHosts = map[string]bool{
+	"metadata.google.internal": true,
+	"metadata.goog":            true,
+	"metadata.azure.internal":  true,
+	"instance-data":            true,
+}
+
+func refuseRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func validateArgoServerURL(raw string) error {
+	if err := domain.ValidateHTTPURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("query strings and fragments are forbidden on Argo CD server_url")
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if forbiddenMetadataHosts[host] {
+		return fmt.Errorf("Argo CD host %q is forbidden (cloud metadata endpoint)", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+			ip.Equal(net.ParseIP("169.254.169.254")) ||
+			ip.Equal(net.ParseIP("100.100.100.200")) ||
+			ip.Equal(net.ParseIP("fd00:ec2::254")) {
+			return fmt.Errorf("Argo CD IP %q is forbidden (link-local/metadata address)", host)
+		}
+	}
+	return nil
+}
 
 type Config struct {
 	BearerToken       string
@@ -27,7 +65,14 @@ type Adapter struct {
 
 func NewAdapter(cfg Config) *Adapter {
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+		cfg.HTTPClient = &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: refuseRedirects,
+		}
+	} else {
+		copied := *cfg.HTTPClient
+		copied.CheckRedirect = refuseRedirects
+		cfg.HTTPClient = &copied
 	}
 	allowed := make(map[string]struct{})
 	for _, raw := range cfg.AllowedServerURLs {
@@ -82,7 +127,7 @@ func (a *Adapter) RefreshStatus(ctx context.Context, binding *domain.ArgoBinding
 
 	serverURL := strings.TrimSpace(binding.ServerURL)
 	if serverURL != "" {
-		if err := domain.ValidateHTTPURL(serverURL); err != nil {
+		if err := validateArgoServerURL(serverURL); err != nil {
 			return nil, fmt.Errorf("invalid argo server_url: %w", err)
 		}
 		if strings.TrimSpace(binding.ApplicationName) == "" {
@@ -104,6 +149,9 @@ func (a *Adapter) RefreshStatus(ctx context.Context, binding *domain.ArgoBinding
 			return nil, fmt.Errorf("query argo server: %w", err)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, fmt.Errorf("argo server returned redirect HTTP %d: redirects are refused to protect credentials", resp.StatusCode)
+		}
 		if resp.StatusCode != http.StatusOK {
 			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			return nil, fmt.Errorf("argo server returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
@@ -178,6 +226,11 @@ func RenderOnboardingManifests(cluster *domain.Cluster, gitBinding *domain.GitBi
 		appName = cluster.Name + "-workloads"
 	}
 
+	sourceRepos := []string{gitBinding.RepoURL}
+	if pURL := strings.TrimSpace(gitBinding.PolicyRepoURL); pURL != "" && pURL != gitBinding.RepoURL {
+		sourceRepos = append(sourceRepos, pURL)
+	}
+
 	appProject := map[string]any{
 		"apiVersion": "argoproj.io/v1alpha1",
 		"kind":       "AppProject",
@@ -187,7 +240,7 @@ func RenderOnboardingManifests(cluster *domain.Cluster, gitBinding *domain.GitBi
 		},
 		"spec": map[string]any{
 			"description": fmt.Sprintf("OpenCube GitOps boundary for cluster %s", cluster.Name),
-			"sourceRepos": []string{gitBinding.RepoURL},
+			"sourceRepos": sourceRepos,
 			"destinations": []map[string]any{
 				{
 					"namespace": "*",

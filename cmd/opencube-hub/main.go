@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"io/fs"
 	"log"
@@ -23,6 +24,7 @@ import (
 	"github.com/bugosvi/Opencube/internal/guardrails"
 	"github.com/bugosvi/Opencube/internal/hub"
 	"github.com/bugosvi/Opencube/internal/llm"
+	"github.com/bugosvi/Opencube/internal/rancher"
 	"github.com/bugosvi/Opencube/internal/rules"
 	"github.com/bugosvi/Opencube/internal/sidecar"
 	"github.com/bugosvi/Opencube/internal/store"
@@ -34,10 +36,16 @@ func main() {
 	dbPath := flag.String("db", envOr("OPENCUBE_DB", "./opencube-hub.db"), "SQLite database path")
 	hubMode := flag.String("hub-mode", envOr("OPENCUBE_HUB_MODE", "multi"), "Hub mode: single or multi")
 	publicURL := flag.String("public-hub-url", envOr("OPENCUBE_PUBLIC_URL", "http://127.0.0.1:8080"), "Externally reachable Hub URL for cluster agents")
+	agentImage := flag.String("agent-image", os.Getenv("OPENCUBE_AGENT_IMAGE"), "Container image for rendered opencube-agent manifests (defaults to ghcr.io/bugosvi/opencube-agent:<version>)")
 	secret := flag.String("signing-secret", os.Getenv("OPENCUBE_SIGNING_SECRET"), "HMAC signing secret (>=16 chars); auto-generated if empty")
 	enableDevOIDC := flag.Bool("enable-dev-oidc", envOr("OPENCUBE_ENABLE_DEV_OIDC", "false") == "true", "Enable local OIDC-compatible login issuer for local dev only")
 	oidcIssuer := flag.String("oidc-issuer-url", os.Getenv("OPENCUBE_OIDC_ISSUER_URL"), "Corporate OIDC IdP issuer URL")
 	oidcClientID := flag.String("oidc-client-id", os.Getenv("OPENCUBE_OIDC_CLIENT_ID"), "Corporate OIDC client ID")
+	oidcProvidersJSON := flag.String("oidc-providers", os.Getenv("OPENCUBE_OIDC_PROVIDERS"), "Optional JSON array of OIDCProviderConfig objects for multi-IdP OIDC")
+	spiffeTrustDomain := flag.String("spiffe-trust-domain", os.Getenv("OPENCUBE_SPIFFE_TRUST_DOMAIN"), "Optional SPIFFE trust domain for cluster agent JWT-SVID attestation (e.g. opencube.enterprise)")
+	spiffeJWKSURL := flag.String("spiffe-jwks-url", os.Getenv("OPENCUBE_SPIFFE_JWKS_URL"), "Optional SPIFFE bundle / JWKS HTTPS URL for verifying agent JWT-SVIDs")
+	rancherURL := flag.String("rancher-url", os.Getenv("OPENCUBE_RANCHER_URL"), "Optional Rancher server URL for /v3/clusters inventory discovery (soft dependency; Fleet is never used)")
+	rancherToken := flag.String("rancher-token", os.Getenv("OPENCUBE_RANCHER_TOKEN"), "Optional Rancher API bearer token")
 	corsOrigins := flag.String("cors-allowed-origins", os.Getenv("OPENCUBE_CORS_ALLOWED_ORIGINS"), "Comma-separated list of allowed CORS origins (empty = same-origin only)")
 	githubToken := flag.String("github-token", os.Getenv("OPENCUBE_GITHUB_TOKEN"), "GitHub App / installation token for Git Bridge")
 	gitlabToken := flag.String("gitlab-token", os.Getenv("OPENCUBE_GITLAB_TOKEN"), "GitLab token for Git Bridge")
@@ -60,8 +68,15 @@ func main() {
 		log.Fatalf("invalid --hub-mode %q: must be 'single' or 'multi'", *hubMode)
 	}
 
-	if !*enableDevOIDC && strings.TrimSpace(*oidcIssuer) == "" {
-		log.Fatalf("authentication configuration required: configure --oidc-issuer-url (and --oidc-client-id) or explicitly pass --enable-dev-oidc=true for local development")
+	var extraIDPs []auth.OIDCProviderConfig
+	if raw := strings.TrimSpace(*oidcProvidersJSON); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &extraIDPs); err != nil {
+			log.Fatalf("invalid --oidc-providers JSON: %v", err)
+		}
+	}
+
+	if !*enableDevOIDC && strings.TrimSpace(*oidcIssuer) == "" && len(extraIDPs) == 0 {
+		log.Fatalf("authentication configuration required: configure --oidc-issuer-url, --oidc-providers, or explicitly pass --enable-dev-oidc=true for local development")
 	}
 
 	signingSecret := *secret
@@ -82,10 +97,13 @@ func main() {
 	defer st.Close()
 
 	authn, err := auth.NewAuthenticator(auth.Config{
-		SigningSecret: []byte(signingSecret),
-		EnableDevOIDC: *enableDevOIDC,
-		OIDCIssuerURL: strings.TrimSpace(*oidcIssuer),
-		OIDCClientID:  strings.TrimSpace(*oidcClientID),
+		SigningSecret:     []byte(signingSecret),
+		EnableDevOIDC:     *enableDevOIDC,
+		OIDCIssuerURL:     strings.TrimSpace(*oidcIssuer),
+		OIDCClientID:      strings.TrimSpace(*oidcClientID),
+		OIDCProviders:     extraIDPs,
+		SPIFFETrustDomain: strings.TrimSpace(*spiffeTrustDomain),
+		SPIFFEJWKSURL:     strings.TrimSpace(*spiffeJWKSURL),
 	})
 	if err != nil {
 		log.Fatalf("init auth: %v", err)
@@ -100,6 +118,14 @@ func main() {
 		log.Fatalf("init llm investigator: %v", err)
 	}
 
+	rancherAdapter, err := rancher.NewAdapter(rancher.Config{
+		ServerURL:   *rancherURL,
+		BearerToken: *rancherToken,
+	})
+	if err != nil {
+		log.Fatalf("init rancher adapter: %v", err)
+	}
+
 	var staticFS fs.FS
 	if *uiDir != "" {
 		staticFS = os.DirFS(*uiDir)
@@ -110,6 +136,7 @@ func main() {
 	srv := hub.NewServer(hub.Config{
 		HubMode:            mode,
 		PublicHubURL:       *publicURL,
+		AgentImage:         strings.TrimSpace(*agentImage),
 		CORSAllowedOrigins: splitCSV(*corsOrigins),
 		Store:              st,
 		Auth:               authn,
@@ -118,6 +145,7 @@ func main() {
 		Investigator:       investigator,
 		SidecarInjector:    sidecar.NewInjector(sidecar.Config{}),
 		CAPIProvisioner:    capi.NewProvisioner(),
+		RancherAdapter:     rancherAdapter,
 		GitBridge: gitbridge.NewBridge(gitbridge.Config{
 			GitHubToken:   *githubToken,
 			GitLabToken:   *gitlabToken,

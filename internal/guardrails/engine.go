@@ -9,31 +9,36 @@ import (
 )
 
 var DefaultProtectedNamespaces = map[string]bool{
-	"kube-system":       true,
-	"kube-public":       true,
-	"kube-node-lease":   true,
-	"opencube-system":   true,
-	"argocd":            true,
-	"cattle-system":     true,
-	"cert-manager":      true,
+	"kube-system":     true,
+	"kube-public":     true,
+	"kube-node-lease": true,
+	"opencube-system": true,
+	"argocd":          true,
+	"cattle-system":   true,
+	"cert-manager":    true,
 }
 
-const DefaultMinAutoGitConfidence = 0.80
+const (
+	DefaultMinAutoGitConfidence             = 0.80
+	DefaultMinCrossClusterAutoGitConfidence = 0.90
+)
 
 type CandidateAction struct {
-	ClusterID      string
-	ClusterLabels  map[string]string
-	SignalType     string
-	RuleID         string
-	Action         string
-	Namespace      string
-	NamespaceCount int
-	ResourceKind   string
-	ResourceName   string
-	Severity       domain.Severity
-	ReplicaDelta   int
-	Confidence     float64
-	SignedRunbook  bool
+	ClusterID        string
+	ClusterLabels    map[string]string
+	SignalType       string
+	RuleID           string
+	Action           string
+	Namespace        string
+	NamespaceCount   int
+	AffectedClusters int  // defaults to 1 when <= 0
+	IsCanary         bool // true when evaluating the canary target cluster in a staged rollout
+	ResourceKind     string
+	ResourceName     string
+	Severity         domain.Severity
+	ReplicaDelta     int
+	Confidence       float64
+	SignedRunbook    bool
 }
 
 type Decision struct {
@@ -42,12 +47,14 @@ type Decision struct {
 	PolicyName        string              `json:"policy_name"`
 	Reason            string              `json:"reason"`
 	RequiredReviewers int                 `json:"required_reviewers"`
+	CanaryRequired    bool                `json:"canary_required,omitempty"`
+	MaxClusters       int                 `json:"max_clusters,omitempty"`
 }
 
 func DefaultClusterPolicy(clusterID, clusterName string) *domain.GuardrailPolicy {
 	return &domain.GuardrailPolicy{
 		Name:        fmt.Sprintf("default-propose-only-%s", clusterName),
-		Description: "Default OpenCube V1 Guardrail profile attached on cluster import: propose-only via Git PR, system namespaces protected.",
+		Description: "Default OpenCube Guardrail profile attached on cluster onboarding: propose-only via Git PR, system namespaces protected.",
 		Scope:       domain.PolicyScopeCluster,
 		ClusterID:   clusterID,
 		Priority:    100,
@@ -72,6 +79,11 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
+	}
+
+	affectedClusters := c.AffectedClusters
+	if affectedClusters <= 0 {
+		affectedClusters = 1
 	}
 
 	var matched []domain.GuardrailPolicy
@@ -109,40 +121,62 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 			}
 		}
 		reviewers := DefaultReviewersForSeverity(c.Severity, 1)
+		if affectedClusters > 1 && reviewers < 2 {
+			reviewers = 2
+		}
 		return Decision{
 			Effect:            domain.PolicyEffectPropose,
 			PolicyID:          "builtin-default-propose-only",
 			PolicyName:        "builtin-default-propose-only",
 			Reason:            "no explicit policy matched; applying safe default (propose-only via Git PR)",
 			RequiredReviewers: reviewers,
+			CanaryRequired:    affectedClusters > 1,
 		}
 	}
 
 	winner := matched[0]
+	cc := winner.Constraints.CrossCluster
+
+	// Compute the tightest non-zero CrossCluster.MaxClusters blast-radius ceiling across ALL matching policies.
+	tightestMax := cc.MaxClusters
+	tightestPolicy := winner
+	for _, mp := range matched {
+		if mp.Constraints.CrossCluster.MaxClusters > 0 {
+			if tightestMax <= 0 || mp.Constraints.CrossCluster.MaxClusters < tightestMax {
+				tightestMax = mp.Constraints.CrossCluster.MaxClusters
+				tightestPolicy = mp
+			}
+		}
+	}
+	effectiveMaxClusters := tightestMax
+
 	if winner.Effect == domain.PolicyEffectDeny {
 		return Decision{
-			Effect:     domain.PolicyEffectDeny,
-			PolicyID:   winner.ID,
-			PolicyName: winner.Name,
-			Reason:     fmt.Sprintf("denied by GuardrailPolicy %q (priority %d)", winner.Name, winner.Priority),
+			Effect:      domain.PolicyEffectDeny,
+			PolicyID:    winner.ID,
+			PolicyName:  winner.Name,
+			Reason:      fmt.Sprintf("denied by GuardrailPolicy %q (priority %d)", winner.Name, winner.Priority),
+			MaxClusters: effectiveMaxClusters,
 		}
 	}
 
 	if isProtectedNS && !containsStr(winner.Constraints.AllowlistedNamespaces, c.Namespace) {
 		return Decision{
-			Effect:     domain.PolicyEffectDeny,
-			PolicyID:   winner.ID,
-			PolicyName: winner.Name,
-			Reason:     fmt.Sprintf("namespace %q is protected and not in policy %q allowlisted_namespaces", c.Namespace, winner.Name),
+			Effect:      domain.PolicyEffectDeny,
+			PolicyID:    winner.ID,
+			PolicyName:  winner.Name,
+			Reason:      fmt.Sprintf("namespace %q is protected and not in policy %q allowlisted_namespaces", c.Namespace, winner.Name),
+			MaxClusters: effectiveMaxClusters,
 		}
 	}
 
 	if winner.Constraints.MaxReplicaDelta > 0 && absInt(c.ReplicaDelta) > winner.Constraints.MaxReplicaDelta {
 		return Decision{
-			Effect:     domain.PolicyEffectDeny,
-			PolicyID:   winner.ID,
-			PolicyName: winner.Name,
-			Reason:     fmt.Sprintf("replica delta %d exceeds policy %q max_replica_delta (%d)", c.ReplicaDelta, winner.Name, winner.Constraints.MaxReplicaDelta),
+			Effect:      domain.PolicyEffectDeny,
+			PolicyID:    winner.ID,
+			PolicyName:  winner.Name,
+			Reason:      fmt.Sprintf("replica delta %d exceeds policy %q max_replica_delta (%d)", c.ReplicaDelta, winner.Name, winner.Constraints.MaxReplicaDelta),
+			MaxClusters: effectiveMaxClusters,
 		}
 	}
 
@@ -152,24 +186,59 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 	}
 	if winner.Constraints.MaxNamespaces > 0 && nsCount > winner.Constraints.MaxNamespaces {
 		return Decision{
-			Effect:     domain.PolicyEffectDeny,
-			PolicyID:   winner.ID,
-			PolicyName: winner.Name,
-			Reason:     fmt.Sprintf("namespace count %d exceeds policy %q max_namespaces (%d)", nsCount, winner.Name, winner.Constraints.MaxNamespaces),
+			Effect:      domain.PolicyEffectDeny,
+			PolicyID:    winner.ID,
+			PolicyName:  winner.Name,
+			Reason:      fmt.Sprintf("namespace count %d exceeds policy %q max_namespaces (%d)", nsCount, winner.Name, winner.Constraints.MaxNamespaces),
+			MaxClusters: effectiveMaxClusters,
+		}
+	}
+
+	// Enforce tightest CrossCluster.MaxClusters blast-radius ceiling across all matching policies.
+	if tightestMax > 0 && affectedClusters > tightestMax {
+		return Decision{
+			Effect:      domain.PolicyEffectDeny,
+			PolicyID:    tightestPolicy.ID,
+			PolicyName:  tightestPolicy.Name,
+			Reason:      fmt.Sprintf("affected clusters %d exceeds policy %q cross_cluster.max_clusters (%d)", affectedClusters, tightestPolicy.Name, tightestMax),
+			MaxClusters: tightestMax,
 		}
 	}
 
 	reviewers := DefaultReviewersForSeverity(c.Severity, winner.Constraints.RequiredReviewers)
+	if cc.RequiredQuorumReviewers > reviewers {
+		reviewers = cc.RequiredQuorumReviewers
+	}
+	if affectedClusters > 1 && reviewers < 2 {
+		reviewers = 2
+	}
 
 	if winner.Effect == domain.PolicyEffectAutoGit {
-		// V2 Safety Boundary (Spec §14.2): cross-cluster auto-git is deferred to V3.
-		if (winner.Scope != domain.PolicyScopeCluster && winner.Scope != domain.PolicyScopeNamespace) || strings.TrimSpace(winner.ClusterID) == "" {
+		isCrossClusterScope := (winner.Scope != domain.PolicyScopeCluster && winner.Scope != domain.PolicyScopeNamespace) || strings.TrimSpace(winner.ClusterID) == ""
+
+		if isCrossClusterScope || affectedClusters > 1 {
+			if !cc.Enabled || !cc.AllowCrossClusterAutoGit || cc.MaxClusters <= 0 || !winner.Constraints.RequireSignedRunbook || winner.Constraints.MinConfidence < DefaultMinCrossClusterAutoGitConfidence {
+				return Decision{
+					Effect:            domain.PolicyEffectPropose,
+					PolicyID:          winner.ID,
+					PolicyName:        winner.Name,
+					Reason:            fmt.Sprintf("policy %q uses cross-cluster scope %q (cluster_id=%q, affected_clusters=%d) without explicit V3 cross_cluster auto-git guardrails; clamped to 'propose' requiring %d reviewer(s)", winner.Name, winner.Scope, winner.ClusterID, affectedClusters, reviewers),
+					RequiredReviewers: reviewers,
+					CanaryRequired:    cc.CanaryFirst || affectedClusters > 1,
+					MaxClusters:       effectiveMaxClusters,
+				}
+			}
+		}
+
+		if cc.CanaryFirst && affectedClusters > 1 && !c.IsCanary {
 			return Decision{
 				Effect:            domain.PolicyEffectPropose,
 				PolicyID:          winner.ID,
 				PolicyName:        winner.Name,
-				Reason:            fmt.Sprintf("policy %q uses cross-cluster scope %q (cluster_id=%q); clamped to 'propose' by OpenCube V2 safety boundary (cross-cluster auto-git deferred to V3)", winner.Name, winner.Scope, winner.ClusterID),
+				Reason:            fmt.Sprintf("policy %q requires canary_first rollout; non-canary cluster downgraded to 'propose' (%d quorum reviewers) awaiting canary verification", winner.Name, reviewers),
 				RequiredReviewers: reviewers,
+				CanaryRequired:    true,
+				MaxClusters:       effectiveMaxClusters,
 			}
 		}
 
@@ -180,6 +249,8 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 				PolicyName:        winner.Name,
 				Reason:            fmt.Sprintf("action %q (rule %q) is not in policy %q allowlisted_runbooks; downgraded to 'propose' for human review", c.Action, c.RuleID, winner.Name),
 				RequiredReviewers: reviewers,
+				CanaryRequired:    cc.CanaryFirst,
+				MaxClusters:       effectiveMaxClusters,
 			}
 		}
 
@@ -190,6 +261,8 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 				PolicyName:        winner.Name,
 				Reason:            fmt.Sprintf("policy %q requires a signed runbook; downgraded to 'propose' for human review", winner.Name),
 				RequiredReviewers: reviewers,
+				CanaryRequired:    cc.CanaryFirst,
+				MaxClusters:       effectiveMaxClusters,
 			}
 		}
 
@@ -201,6 +274,8 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 					PolicyName:        winner.Name,
 					Reason:            fmt.Sprintf("current UTC time %s is outside policy %q auto-git window %s–%s; downgraded to 'propose' for human review", now.Format("15:04"), winner.Name, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC),
 					RequiredReviewers: reviewers,
+					CanaryRequired:    cc.CanaryFirst,
+					MaxClusters:       effectiveMaxClusters,
 				}
 			}
 		}
@@ -209,6 +284,9 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		if minConf <= 0 {
 			minConf = DefaultMinAutoGitConfidence
 		}
+		if isCrossClusterScope && minConf < DefaultMinCrossClusterAutoGitConfidence {
+			minConf = DefaultMinCrossClusterAutoGitConfidence
+		}
 		if c.Confidence < minConf {
 			return Decision{
 				Effect:            domain.PolicyEffectPropose,
@@ -216,6 +294,8 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 				PolicyName:        winner.Name,
 				Reason:            fmt.Sprintf("confidence %.2f is below policy %q min_confidence threshold %.2f; escalated to 'propose' for human review", c.Confidence, winner.Name, minConf),
 				RequiredReviewers: reviewers,
+				CanaryRequired:    cc.CanaryFirst,
+				MaxClusters:       effectiveMaxClusters,
 			}
 		}
 
@@ -225,23 +305,26 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 			PolicyName:        winner.Name,
 			Reason:            fmt.Sprintf("approved for autonomous GitOps merge by GuardrailPolicy %q (allowlisted runbook, confidence %.2f >= %.2f)", winner.Name, c.Confidence, minConf),
 			RequiredReviewers: 0,
+			CanaryRequired:    cc.CanaryFirst,
+			MaxClusters:       effectiveMaxClusters,
 		}
 	}
 
 	if winner.Constraints.AllowedStartUTC != "" && winner.Constraints.AllowedEndUTC != "" {
 		if !inUTCWindow(now, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC) {
 			return Decision{
-				Effect:     domain.PolicyEffectDeny,
-				PolicyID:   winner.ID,
-				PolicyName: winner.Name,
-				Reason:     fmt.Sprintf("current UTC time %s is outside policy %q window %s–%s", now.Format("15:04"), winner.Name, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC),
+				Effect:      domain.PolicyEffectDeny,
+				PolicyID:    winner.ID,
+				PolicyName:  winner.Name,
+				Reason:      fmt.Sprintf("current UTC time %s is outside policy %q window %s–%s", now.Format("15:04"), winner.Name, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC),
+				MaxClusters: effectiveMaxClusters,
 			}
 		}
 	}
 
 	reason := fmt.Sprintf("allowed as Git PR proposal by GuardrailPolicy %q", winner.Name)
 	if winner.Effect != domain.PolicyEffectPropose {
-		reason = fmt.Sprintf("policy %q requested %q; clamped to 'propose' by OpenCube V2 safety boundary", winner.Name, winner.Effect)
+		reason = fmt.Sprintf("policy %q requested %q; clamped to 'propose' by OpenCube Guardrails safety boundary", winner.Name, winner.Effect)
 	}
 
 	return Decision{
@@ -250,6 +333,8 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		PolicyName:        winner.Name,
 		Reason:            reason,
 		RequiredReviewers: reviewers,
+		CanaryRequired:    cc.CanaryFirst || affectedClusters > 1,
+		MaxClusters:       effectiveMaxClusters,
 	}
 }
 

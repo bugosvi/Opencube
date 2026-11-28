@@ -44,6 +44,8 @@ func main() {
 		newLoginCmd(),
 		newStatusCmd(),
 		newClusterCmd(),
+		newRancherCmd(),
+		newTenantCmd(),
 		newPolicyCmd(),
 		newAgentCmd(),
 		newSidecarCmd(),
@@ -51,6 +53,7 @@ func main() {
 		newIncidentCmd(),
 		newProposalCmd(),
 		newAuditCmd(),
+		newProvidersCmd(),
 	)
 
 	if err := root.Execute(); err != nil {
@@ -160,7 +163,7 @@ func printJSON(v any) error {
 }
 
 func newLoginCmd() *cobra.Command {
-	var email, name, role string
+	var email, name, role, tenantID string
 	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Authenticate with OpenCube Hub and save session credentials",
@@ -187,15 +190,17 @@ func newLoginCmd() *cobra.Command {
 				return nil
 			}
 			var res struct {
-				Token   string `json:"token"`
-				ActorID string `json:"actor_id"`
-				Name    string `json:"name"`
-				Role    string `json:"role"`
+				Token    string `json:"token"`
+				ActorID  string `json:"actor_id"`
+				Name     string `json:"name"`
+				Role     string `json:"role"`
+				TenantID string `json:"tenant_id"`
 			}
 			if err := apiCall(http.MethodPost, "/api/v1/auth/login", map[string]any{
-				"email": email,
-				"name":  name,
-				"role":  role,
+				"email":     email,
+				"name":      name,
+				"role":      role,
+				"tenant_id": tenantID,
 			}, &res); err != nil {
 				return err
 			}
@@ -205,13 +210,14 @@ func newLoginCmd() *cobra.Command {
 			if flagJSON {
 				return printJSON(res)
 			}
-			fmt.Printf("Logged in to %s as %s (role=%s)\n", cfg.HubURL, res.ActorID, res.Role)
+			fmt.Printf("Logged in to %s as %s (role=%s, tenant=%s)\n", cfg.HubURL, res.ActorID, res.Role, valueOrDash(res.TenantID))
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&email, "email", "sre@opencube.local", "Operator email")
 	cmd.Flags().StringVar(&name, "name", "Platform SRE", "Operator display name")
 	cmd.Flags().StringVar(&role, "role", "admin", "Role (admin, operator, viewer)")
+	cmd.Flags().StringVar(&tenantID, "tenant-id", "default", "Tenant ID for dev login session")
 	return cmd
 }
 
@@ -228,7 +234,7 @@ func newStatusCmd() *cobra.Command {
 				return printJSON(ov)
 			}
 			fmt.Printf("OpenCube Hub %s (mode: %s)\n", ov.Version, ov.HubMode)
-			fmt.Printf("Clusters: %d (Healthy Agents: %d, Argo Synced: %d)\n", ov.TotalClusters, ov.HealthyAgents, ov.SyncedClusters)
+			fmt.Printf("Tenants: %d | Clusters: %d (Healthy Agents: %d, Argo Synced: %d, Rancher Linked: %d)\n", ov.TotalTenants, ov.TotalClusters, ov.HealthyAgents, ov.SyncedClusters, ov.RancherClusters)
 			fmt.Printf("Incidents: %d open | Proposals: %d pending, %d synced, %d denied\n", ov.OpenIncidents, ov.PendingProposals, ov.SyncedProposals, ov.DeniedProposals)
 			fmt.Printf("Guardrail Policies: %d | Enabled Sidecars: %d | Immutable Audit Events: %d\n", ov.ActivePolicies, ov.EnabledSidecars, ov.TotalAuditEvents)
 			return nil
@@ -242,7 +248,7 @@ func newClusterCmd() *cobra.Command {
 		Short: "Manage imported Kubernetes clusters",
 	}
 
-	var distro, env, apiServer, gitProvider, gitTopology, repoURL, baseBranch, manifestRoot, argoMode, argoURL, argoApp, monURL, promURL string
+	var tenantID, distro, env, apiServer, gitProvider, gitTopology, repoURL, policyRepoURL, baseBranch, manifestRoot, argoMode, argoURL, argoApp, monURL, promURL string
 	importCmd := &cobra.Command{
 		Use:   "import <name>",
 		Short: "Import an existing Kubernetes cluster with GitOps + Guardrails",
@@ -250,6 +256,7 @@ func newClusterCmd() *cobra.Command {
 		RunE: func(_ *cobra.Command, args []string) error {
 			var resp map[string]any
 			err := apiCall(http.MethodPost, "/api/v1/clusters", map[string]any{
+				"tenant_id":        tenantID,
 				"name":             args[0],
 				"distribution":     distro,
 				"environment":      env,
@@ -257,6 +264,7 @@ func newClusterCmd() *cobra.Command {
 				"git_provider":     gitProvider,
 				"git_topology":     gitTopology,
 				"repo_url":         repoURL,
+				"policy_repo_url":  policyRepoURL,
 				"base_branch":      baseBranch,
 				"manifest_root":    manifestRoot,
 				"argo_mode":        argoMode,
@@ -279,12 +287,14 @@ func newClusterCmd() *cobra.Command {
 			return nil
 		},
 	}
+	importCmd.Flags().StringVar(&tenantID, "tenant-id", "", "Target tenant ID (defaults to principal tenant or 'default')")
 	importCmd.Flags().StringVar(&distro, "distro", "eks", "Kubernetes distribution (eks, aks, gke, openshift, rke2, vanilla)")
 	importCmd.Flags().StringVar(&env, "env", "production", "Environment (production, staging, dev)")
 	importCmd.Flags().StringVar(&apiServer, "api-server", "", "Kubernetes API server URL")
 	importCmd.Flags().StringVar(&gitProvider, "git-provider", "local", "Git provider (github, gitlab, local)")
 	importCmd.Flags().StringVar(&gitTopology, "git-topology", "repo-per-cluster", "Git topology (repo-per-cluster, mono-repo, hub-of-hubs)")
 	importCmd.Flags().StringVar(&repoURL, "repo-url", "", "GitOps repository URL")
+	importCmd.Flags().StringVar(&policyRepoURL, "policy-repo-url", "", "Optional global policy repository URL (hub-of-hubs)")
 	importCmd.Flags().StringVar(&baseBranch, "base-branch", "main", "Target GitOps base branch")
 	importCmd.Flags().StringVar(&manifestRoot, "manifest-root", "workloads", "Manifest directory inside Git repo")
 	importCmd.Flags().StringVar(&argoMode, "argo-mode", "byo", "Argo CD mode (byo or hub-managed)")
@@ -293,19 +303,24 @@ func newClusterCmd() *cobra.Command {
 	importCmd.Flags().StringVar(&monURL, "monitoring-url", "", "Grafana/Datadog workload dashboard URL")
 	importCmd.Flags().StringVar(&promURL, "prometheus-url", "", "Prometheus API URL")
 
+	var listTenantID string
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered clusters",
 		RunE: func(_ *cobra.Command, _ []string) error {
+			path := "/api/v1/clusters"
+			if listTenantID != "" {
+				path += "?tenant_id=" + url.QueryEscape(listTenantID)
+			}
 			var list []domain.Cluster
-			if err := apiCall(http.MethodGet, "/api/v1/clusters", nil, &list); err != nil {
+			if err := apiCall(http.MethodGet, path, nil, &list); err != nil {
 				return err
 			}
 			if flagJSON {
 				return printJSON(list)
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tNAME\tDISTRO\tENV\tAGENT\tGIT TOPOLOGY\tARGO SYNC")
+			fmt.Fprintln(tw, "ID\tTENANT\tNAME\tDISTRO\tENV\tAGENT\tGIT TOPOLOGY\tARGO SYNC")
 			for _, c := range list {
 				agentSt := c.Status
 				if c.AgentStatus != nil {
@@ -319,11 +334,12 @@ func newClusterCmd() *cobra.Command {
 				if c.ArgoBinding != nil {
 					argoSt = fmt.Sprintf("%s/%s", c.ArgoBinding.SyncStatus, c.ArgoBinding.HealthStatus)
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, c.Name, c.Distribution, c.Environment, agentSt, topo, argoSt)
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, valueOrDash(c.TenantID), c.Name, c.Distribution, c.Environment, agentSt, topo, argoSt)
 			}
 			return tw.Flush()
 		},
 	}
+	listCmd.Flags().StringVar(&listTenantID, "tenant-id", "", "Filter by tenant ID")
 
 	getCmd := &cobra.Command{
 		Use:   "get <id-or-name>",
@@ -410,7 +426,7 @@ func newClusterCmd() *cobra.Command {
 		},
 	}
 
-	var provInfra, provK8sVer, provEnv, provRegion, provInstanceType, provClusterClass, provCAPINamespace, provGitProvider, provGitTopology, provRepoURL, provBaseBranch, provManifestRoot, provArgoMode, provArgoURL, provArgoApp, provMonURL, provPromURL string
+	var provTenantID, provInfra, provK8sVer, provEnv, provRegion, provInstanceType, provClusterClass, provCAPINamespace, provGitProvider, provGitTopology, provRepoURL, provPolicyRepoURL, provBaseBranch, provManifestRoot, provArgoMode, provArgoURL, provArgoApp, provMonURL, provPromURL string
 	var provWorkers, provCPNodes int
 	provisionCmd := &cobra.Command{
 		Use:   "provision <name>",
@@ -419,6 +435,7 @@ func newClusterCmd() *cobra.Command {
 		RunE: func(_ *cobra.Command, args []string) error {
 			var resp map[string]any
 			err := apiCall(http.MethodPost, "/api/v1/clusters/provision", map[string]any{
+				"tenant_id":           provTenantID,
 				"name":                args[0],
 				"environment":         provEnv,
 				"infra_provider":      provInfra,
@@ -432,6 +449,7 @@ func newClusterCmd() *cobra.Command {
 				"git_provider":        provGitProvider,
 				"git_topology":        provGitTopology,
 				"repo_url":            provRepoURL,
+				"policy_repo_url":     provPolicyRepoURL,
 				"base_branch":         provBaseBranch,
 				"manifest_root":       provManifestRoot,
 				"argo_mode":           provArgoMode,
@@ -454,6 +472,7 @@ func newClusterCmd() *cobra.Command {
 			return nil
 		},
 	}
+	provisionCmd.Flags().StringVar(&provTenantID, "tenant-id", "", "Target tenant ID")
 	provisionCmd.Flags().StringVar(&provInfra, "infra", "docker", "CAPI infrastructure provider (aws, azure, gcp, vsphere, docker)")
 	provisionCmd.Flags().StringVar(&provK8sVer, "k8s-version", "v1.31.4+rke2r1", "Target Kubernetes / RKE2 version")
 	provisionCmd.Flags().IntVar(&provWorkers, "workers", 3, "Worker topology replica count")
@@ -466,6 +485,7 @@ func newClusterCmd() *cobra.Command {
 	provisionCmd.Flags().StringVar(&provGitProvider, "git-provider", "local", "Git provider (github, gitlab, local)")
 	provisionCmd.Flags().StringVar(&provGitTopology, "git-topology", "repo-per-cluster", "Git topology (repo-per-cluster, mono-repo, hub-of-hubs)")
 	provisionCmd.Flags().StringVar(&provRepoURL, "repo-url", "", "GitOps repository URL")
+	provisionCmd.Flags().StringVar(&provPolicyRepoURL, "policy-repo-url", "", "Optional global policy repository URL (hub-of-hubs)")
 	provisionCmd.Flags().StringVar(&provBaseBranch, "base-branch", "main", "Target GitOps base branch")
 	provisionCmd.Flags().StringVar(&provManifestRoot, "manifest-root", "workloads", "Manifest directory inside Git repo")
 	provisionCmd.Flags().StringVar(&provArgoMode, "argo-mode", "byo", "Argo CD mode (byo or hub-managed)")
@@ -487,7 +507,7 @@ func newPolicyCmd() *cobra.Command {
 	var file string
 	applyCmd := &cobra.Command{
 		Use:   "apply -f <policy.yaml>",
-		Short: "Apply a GuardrailPolicy YAML/JSON file (deny, propose, or single-cluster auto-git)",
+		Short: "Apply a GuardrailPolicy YAML/JSON file (deny, propose, auto-git, or guarded cross-cluster)",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			raw, err := os.ReadFile(file)
 			if err != nil {
@@ -549,14 +569,21 @@ func newPolicyCmd() *cobra.Command {
 	applyCmd.Flags().StringVarP(&file, "file", "f", "", "Path to GuardrailPolicy YAML or JSON file")
 	_ = applyCmd.MarkFlagRequired("file")
 
-	var clusterID string
+	var clusterID, tenantID string
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List active GuardrailPolicies",
 		RunE: func(_ *cobra.Command, _ []string) error {
-			path := "/api/v1/policies"
+			q := url.Values{}
 			if clusterID != "" {
-				path += "?cluster_id=" + url.QueryEscape(clusterID)
+				q.Set("cluster_id", clusterID)
+			}
+			if tenantID != "" {
+				q.Set("tenant_id", tenantID)
+			}
+			path := "/api/v1/policies"
+			if enc := q.Encode(); enc != "" {
+				path += "?" + enc
 			}
 			var list []domain.GuardrailPolicy
 			if err := apiCall(http.MethodGet, path, nil, &list); err != nil {
@@ -566,18 +593,19 @@ func newPolicyCmd() *cobra.Command {
 				return printJSON(list)
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tNAME\tSCOPE\tCLUSTER\tEFFECT\tPRIORITY\tREVIEWERS")
+			fmt.Fprintln(tw, "ID\tTENANT\tNAME\tSCOPE\tCLUSTER\tEFFECT\tPRIORITY\tREVIEWERS")
 			for _, p := range list {
 				cls := p.ClusterID
 				if cls == "" {
 					cls = "*"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\n", p.ID, p.Name, p.Scope, cls, p.Effect, p.Priority, p.Constraints.RequiredReviewers)
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n", p.ID, valueOrDash(p.TenantID), p.Name, p.Scope, cls, p.Effect, p.Priority, p.Constraints.RequiredReviewers)
 			}
 			return tw.Flush()
 		},
 	}
 	listCmd.Flags().StringVar(&clusterID, "cluster-id", "", "Filter policies applicable to cluster")
+	listCmd.Flags().StringVar(&tenantID, "tenant-id", "", "Filter policies by tenant ID (admin only)")
 
 	getCmd := &cobra.Command{
 		Use:   "get <id-or-name>",
@@ -1035,8 +1063,286 @@ func newProposalCmd() *cobra.Command {
 		},
 	}
 
-	propCmd.AddCommand(listCmd, showCmd, approveCmd, rejectCmd)
+	var ccClusterIDs, ccSelectorRaw, ccTenantID, ccSigType, ccSeverity, ccNS, ccKind, ccResource, ccMessage string
+	crossClusterCmd := &cobra.Command{
+		Use:   "cross-cluster",
+		Short: "Coordinate a staged (canary-first) GitOps remediation proposal across multiple clusters",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			var ids []string
+			for _, part := range strings.Split(ccClusterIDs, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					ids = append(ids, trimmed)
+				}
+			}
+			selector := map[string]string{}
+			for _, kv := range strings.Split(ccSelectorRaw, ",") {
+				kv = strings.TrimSpace(kv)
+				if kv == "" {
+					continue
+				}
+				parts := strings.SplitN(kv, "=", 2)
+				if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+					return fmt.Errorf("invalid --selector entry %q: expected key=value", kv)
+				}
+				selector[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+			}
+			var resp struct {
+				CoordinationID   string            `json:"coordination_id"`
+				AffectedClusters int               `json:"affected_clusters"`
+				CanaryClusterID  string            `json:"canary_cluster_id"`
+				Proposals        []domain.Proposal `json:"proposals"`
+			}
+			if err := apiCall(http.MethodPost, "/api/v1/proposals/cross-cluster", map[string]any{
+				"cluster_ids":    ids,
+				"label_selector": selector,
+				"tenant_id":      ccTenantID,
+				"signal_type":    ccSigType,
+				"severity":       ccSeverity,
+				"namespace":      ccNS,
+				"kind":           ccKind,
+				"resource_name":  ccResource,
+				"message":        ccMessage,
+			}, &resp); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(resp)
+			}
+			fmt.Printf("Coordinated rollout %s across %d cluster(s) (canary=%s)\n", resp.CoordinationID, resp.AffectedClusters, resp.CanaryClusterID)
+			for _, p := range resp.Proposals {
+				stage := "follower"
+				if p.IsCanary {
+					stage = "canary"
+				}
+				fmt.Printf("  - [%s] %s on %s: effect=%s status=%s reviewers=%d pr=%s\n",
+					stage, p.ID, p.ClusterID, p.Effect, p.Status, p.RequiredReviewers, valueOrDash(p.PRURL))
+			}
+			return nil
+		},
+	}
+	crossClusterCmd.Flags().StringVar(&ccClusterIDs, "cluster-ids", "", "Comma-separated cluster IDs or names")
+	crossClusterCmd.Flags().StringVar(&ccSelectorRaw, "selector", "", "Comma-separated label selector key=value pairs")
+	crossClusterCmd.Flags().StringVar(&ccTenantID, "tenant-id", "", "Optional tenant ID filter")
+	crossClusterCmd.Flags().StringVar(&ccSigType, "signal-type", "OOMKilled", "Target remediation signal type")
+	crossClusterCmd.Flags().StringVar(&ccSeverity, "severity", "high", "Severity (low, medium, high, critical)")
+	crossClusterCmd.Flags().StringVar(&ccNS, "namespace", "payments", "Workload namespace")
+	crossClusterCmd.Flags().StringVar(&ccKind, "kind", "Deployment", "Workload kind")
+	crossClusterCmd.Flags().StringVar(&ccResource, "resource", "", "Target workload name")
+	crossClusterCmd.Flags().StringVar(&ccMessage, "message", "", "Optional rationale message")
+	_ = crossClusterCmd.MarkFlagRequired("resource")
+
+	propCmd.AddCommand(listCmd, showCmd, approveCmd, rejectCmd, crossClusterCmd)
 	return propCmd
+}
+
+func newRancherCmd() *cobra.Command {
+	rCmd := &cobra.Command{
+		Use:   "rancher",
+		Short: "Discover and link Rancher-managed clusters into OpenCube (admin-only; Argo CD GitOps only; Fleet never used)",
+	}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "Preview discoverable clusters from optional Rancher /v3/clusters inventory (admin-only)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			var resp struct {
+				RancherURL string `json:"rancher_url"`
+				Clusters   []struct {
+					RancherID         string `json:"rancher_id"`
+					Name              string `json:"name"`
+					Distribution      string `json:"distribution"`
+					State             string `json:"state"`
+					NodeCount         int    `json:"node_count"`
+					KubernetesVersion string `json:"kubernetes_version"`
+					Linked            bool   `json:"linked"`
+					OpenCubeClusterID string `json:"opencube_cluster_id"`
+					TenantID          string `json:"tenant_id"`
+					RancherUIURL      string `json:"rancher_ui_url"`
+				} `json:"clusters"`
+			}
+			if err := apiCall(http.MethodGet, "/api/v1/rancher/clusters", nil, &resp); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(resp)
+			}
+			fmt.Printf("Rancher Inventory (%s):\n", resp.RancherURL)
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "RANCHER ID\tNAME\tDISTRO\tSTATE\tNODES\tK8S VERSION\tLINKED\tTENANT\tOPENCUBE ID")
+			for _, c := range resp.Clusters {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%v\t%s\t%s\n",
+					c.RancherID, c.Name, c.Distribution, c.State, c.NodeCount, valueOrDash(c.KubernetesVersion), c.Linked, valueOrDash(c.TenantID), valueOrDash(c.OpenCubeClusterID))
+			}
+			return tw.Flush()
+		},
+	}
+
+	var clusterIDsRaw, tenantID, env, gitProvider, gitTopology, repoURL, repoTemplate, policyRepoURL, baseBranch, manifestRoot, argoMode, argoURL, argoProject string
+	syncCmd := &cobra.Command{
+		Use:   "sync",
+		Short: "Link Rancher clusters into OpenCube with Git + Argo CD bindings and default propose-only Guardrails (admin-only)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			var ids []string
+			for _, part := range strings.Split(clusterIDsRaw, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					ids = append(ids, trimmed)
+				}
+			}
+			var resp struct {
+				RancherURL string           `json:"rancher_url"`
+				Synced     []map[string]any `json:"synced"`
+				Skipped    []string         `json:"skipped"`
+			}
+			if err := apiCall(http.MethodPost, "/api/v1/rancher/sync", map[string]any{
+				"cluster_ids":       ids,
+				"tenant_id":         tenantID,
+				"environment":       env,
+				"git_provider":      gitProvider,
+				"git_topology":      gitTopology,
+				"repo_url":          repoURL,
+				"repo_url_template": repoTemplate,
+				"policy_repo_url":   policyRepoURL,
+				"base_branch":       baseBranch,
+				"manifest_root":     manifestRoot,
+				"argo_mode":         argoMode,
+				"argo_server_url":   argoURL,
+				"argo_project":      argoProject,
+			}, &resp); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(resp)
+			}
+			fmt.Printf("Synced %d Rancher cluster(s) into OpenCube (skipped %d already linked)\n", len(resp.Synced), len(resp.Skipped))
+			for _, item := range resp.Synced {
+				cls, _ := item["cluster"].(map[string]any)
+				fmt.Printf("  - %v (%v) [rancher_id=%v, ui=%v]\n", cls["name"], cls["id"], cls["rancher_cluster_id"], cls["rancher_ui_url"])
+			}
+			return nil
+		},
+	}
+	syncCmd.Flags().StringVar(&clusterIDsRaw, "cluster-ids", "", "Comma-separated Rancher cluster IDs to sync (empty = all unlinked)")
+	syncCmd.Flags().StringVar(&tenantID, "tenant-id", "", "Target OpenCube tenant ID")
+	syncCmd.Flags().StringVar(&env, "env", "", "Default environment override (production, staging, dev)")
+	syncCmd.Flags().StringVar(&gitProvider, "git-provider", "local", "Git provider (local, github, gitlab)")
+	syncCmd.Flags().StringVar(&gitTopology, "git-topology", "repo-per-cluster", "Git topology (repo-per-cluster, mono-repo, hub-of-hubs)")
+	syncCmd.Flags().StringVar(&repoURL, "repo-url", "", "GitOps repository URL")
+	syncCmd.Flags().StringVar(&repoTemplate, "repo-url-template", "", "Optional GitOps repo URL template e.g. https://github.com/acme/%s-gitops")
+	syncCmd.Flags().StringVar(&policyRepoURL, "policy-repo-url", "", "Optional global policy repo URL (hub-of-hubs)")
+	syncCmd.Flags().StringVar(&baseBranch, "base-branch", "main", "Git base branch")
+	syncCmd.Flags().StringVar(&manifestRoot, "manifest-root", "workloads", "Manifest directory inside Git repo")
+	syncCmd.Flags().StringVar(&argoMode, "argo-mode", "byo", "Argo CD mode (byo or hub-managed; Fleet is forbidden)")
+	syncCmd.Flags().StringVar(&argoURL, "argo-url", "", "Optional Argo CD server URL")
+	syncCmd.Flags().StringVar(&argoProject, "argo-project", "opencube-managed", "Argo CD AppProject name")
+
+	rCmd.AddCommand(listCmd, syncCmd)
+	return rCmd
+}
+
+func newTenantCmd() *cobra.Command {
+	tCmd := &cobra.Command{
+		Use:   "tenant",
+		Short: "Manage OpenCube soft multi-tenancy & hub-of-hubs Git org boundaries",
+	}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List tenants visible to the current principal",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			var list []domain.Tenant
+			if err := apiCall(http.MethodGet, "/api/v1/tenants", nil, &list); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(list)
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tSLUG\tNAME\tMAX CLUSTERS\tALLOWED GIT ORGS\tGLOBAL POLICY REPO")
+			for _, t := range list {
+				orgs := "-"
+				if len(t.AllowedGitOrgs) > 0 {
+					orgs = strings.Join(t.AllowedGitOrgs, ",")
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
+					t.ID, t.Slug, t.Name, t.MaxClusters, orgs, valueOrDash(t.GlobalPolicyRepoURL))
+			}
+			return tw.Flush()
+		},
+	}
+
+	var name, globalPolicyRepo, allowedOrgsRaw string
+	var maxClusters int
+	createCmd := &cobra.Command{
+		Use:   "create <slug>",
+		Short: "Create a tenant with optional Git org boundaries and cluster quota (admin only)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			slug := strings.TrimSpace(args[0])
+			if name == "" {
+				name = slug
+			}
+			var orgs []string
+			for _, part := range strings.Split(allowedOrgsRaw, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					orgs = append(orgs, trimmed)
+				}
+			}
+			var created domain.Tenant
+			if err := apiCall(http.MethodPost, "/api/v1/tenants", map[string]any{
+				"id":                     slug,
+				"slug":                   slug,
+				"name":                   name,
+				"global_policy_repo_url": globalPolicyRepo,
+				"allowed_git_orgs":       orgs,
+				"max_clusters":           maxClusters,
+			}, &created); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(created)
+			}
+			fmt.Printf("Created tenant %s (slug=%s, max_clusters=%d)\n", created.Name, created.Slug, created.MaxClusters)
+			return nil
+		},
+	}
+	createCmd.Flags().StringVar(&name, "name", "", "Human-readable tenant display name")
+	createCmd.Flags().StringVar(&globalPolicyRepo, "global-policy-repo-url", "", "Global policy Git repository URL for hub-of-hubs inheritance")
+	createCmd.Flags().StringVar(&allowedOrgsRaw, "allowed-git-orgs", "", "Comma-separated allowed GitHub/GitLab orgs/groups")
+	createCmd.Flags().IntVar(&maxClusters, "max-clusters", 0, "Maximum clusters allowed in tenant (0 = unlimited)")
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete <tenant-id>",
+		Short: "Delete a tenant (admin only; 'default' tenant cannot be deleted)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res map[string]any
+			if err := apiCall(http.MethodDelete, "/api/v1/tenants/"+url.PathEscape(args[0]), nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Printf("Deleted tenant %v\n", res["deleted"])
+			return nil
+		},
+	}
+
+	tCmd.AddCommand(listCmd, createCmd, deleteCmd)
+	return tCmd
+}
+
+func newProvidersCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "providers",
+		Short: "Inspect registered signal, Git, CAPI, LLM, lifecycle, and identity providers & compatibility matrix",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			var cat map[string]any
+			if err := apiCall(http.MethodGet, "/api/v1/providers", nil, &cat); err != nil {
+				return err
+			}
+			return printJSON(cat)
+		},
+	}
 }
 
 func newAuditCmd() *cobra.Command {

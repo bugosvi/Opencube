@@ -24,6 +24,9 @@ spec:
               type: object
               required: ["scope", "effect"]
               properties:
+                tenant_id:
+                  type: string
+                  default: "default"
                 description:
                   type: string
                 scope:
@@ -38,7 +41,7 @@ spec:
                   default: 100
                 effect:
                   type: string
-                  description: "V2 permits deny, propose, and single-cluster/namespace auto-git (cross-cluster auto-git deferred to V3)"
+                  description: "V3 permits deny, propose, single-cluster auto-git, and guarded cross-cluster auto-git when constraints.cross_cluster is explicitly enabled"
                   enum: ["deny", "propose", "auto-git"]
                 match:
                   type: object
@@ -85,6 +88,21 @@ spec:
                       type: string
                     allowed_end_utc:
                       type: string
+                    cross_cluster:
+                      type: object
+                      properties:
+                        enabled:
+                          type: boolean
+                        max_clusters:
+                          type: integer
+                          minimum: 0
+                        canary_first:
+                          type: boolean
+                        allow_cross_cluster_auto_git:
+                          type: boolean
+                        required_quorum_reviewers:
+                          type: integer
+                          minimum: 0
                 escalation:
                   type: string
 ---
@@ -114,13 +132,24 @@ spec:
               type: object
               required: ["distribution", "git_topology", "repo_url"]
               properties:
+                tenant_id:
+                  type: string
+                  default: "default"
                 distribution:
                   type: string
                 environment:
                   type: string
                 onboarding_path:
                   type: string
-                  enum: ["import", "capi"]
+                  enum: ["import", "capi", "rancher"]
+                rancher:
+                  type: object
+                  description: "Optional Rancher inventory metadata (Argo CD remains sole GitOps engine; Fleet is never used)"
+                  properties:
+                    cluster_id:
+                      type: string
+                    ui_url:
+                      type: string
                 git_provider:
                   type: string
                   enum: ["github", "gitlab", "local"]
@@ -128,6 +157,8 @@ spec:
                   type: string
                   enum: ["repo-per-cluster", "mono-repo", "hub-of-hubs"]
                 repo_url:
+                  type: string
+                policy_repo_url:
                   type: string
                 base_branch:
                   type: string
@@ -161,6 +192,9 @@ spec:
             spec:
               type: object
               properties:
+                tenant_id: { type: string }
+                coordination_id: { type: string }
+                is_canary: { type: boolean }
                 cluster_id: { type: string }
                 rule_id: { type: string }
                 action: { type: string }
