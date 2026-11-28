@@ -24,3 +24,25 @@ spec:
   namespace: pci-cardholder
   priority: 500
   effect: deny
+---
+apiVersion: opencube.io/v1alpha1
+kind: GuardrailPolicy
+metadata:
+  name: payments-allowlisted-auto-git
+  namespace: payments
+spec:
+  description: V2 single-namespace autonomous GitOps merge for allowlisted memory rightsizing and scaling runbooks above 0.85 confidence
+  scope: namespace
+  cluster_id: eks-prod-eu
+  namespace: payments
+  priority: 350
+  effect: auto-git
+  constraints:
+    max_replica_delta: 3
+    max_namespaces: 1
+    allowlisted_runbooks:
+      - rightsize-memory
+      - scale-replicas
+    min_confidence: 0.85
+    require_signed_runbook: true
+  escalation: downgrade-to-propose

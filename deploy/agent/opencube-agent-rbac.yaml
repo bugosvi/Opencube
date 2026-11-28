@@ -16,7 +16,7 @@ rules:
     resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["opencube.io"]
-    resources: ["guardrailpolicies"]
+    resources: ["guardrailpolicies", "sidecarinjects"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["opencube.io"]
     resources: ["proposals"]

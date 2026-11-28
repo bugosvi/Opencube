@@ -4,10 +4,13 @@ import {
   AlertTriangle,
   Boxes,
   CheckCircle2,
+  Cpu,
+  Eye,
   ExternalLink,
   FileCode2,
   GitBranch,
   GitPullRequest,
+  Layers,
   Lock,
   LogOut,
   Plus,
@@ -16,7 +19,9 @@ import {
   Server,
   Shield,
   ShieldAlert,
+  Sparkles,
   Terminal,
+  Trash2,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -26,13 +31,22 @@ import {
   Cluster,
   GuardrailPolicy,
   HubOverview,
+  Incident,
   Proposal,
+  SidecarBinding,
   apiFetch,
 } from './api';
 
-type TabKey = 'clusters' | 'proposals' | 'policies' | 'audit';
+type TabKey = 'clusters' | 'incidents' | 'proposals' | 'policies' | 'sidecars' | 'audit';
 
 const TOKEN_KEY = 'opencube_v1_token';
+
+const KNOWN_RUNBOOKS = [
+  'rightsize-memory',
+  'scale-replicas',
+  'rollback-image',
+  'tune-probe',
+] as const;
 
 function safeHttpUrl(u?: string): string | undefined {
   if (!u) return undefined;
@@ -60,17 +74,23 @@ export default function App() {
   const [selectedClusterId, setSelectedClusterId] = useState<string>('');
   const [overview, setOverview] = useState<HubOverview | null>(null);
   const [clusters, setClusters] = useState<Cluster[]>([]);
+  const [incidents, setIncidents] = useState<Incident[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [policies, setPolicies] = useState<GuardrailPolicy[]>([]);
+  const [sidecars, setSidecars] = useState<SidecarBinding[]>([]);
   const [audits, setAudits] = useState<AuditEvent[]>([]);
   const [activeProposalId, setActiveProposalId] = useState<string>('');
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyProposalId, setBusyProposalId] = useState<string>('');
+  const [busyIncidentId, setBusyIncidentId] = useState<string>('');
+  const [busySidecarId, setBusySidecarId] = useState<string>('');
 
   const [showImport, setShowImport] = useState(false);
+  const [showProvisionCAPI, setShowProvisionCAPI] = useState(false);
   const [showSignalModal, setShowSignalModal] = useState(false);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [showSidecarModal, setShowSidecarModal] = useState(false);
   const [manifestModal, setManifestModal] = useState<{ title: string; yaml: string } | null>(null);
 
   const canMutate = principal?.role === 'admin' || principal?.role === 'operator';
@@ -82,20 +102,24 @@ export default function App() {
       try {
         const qs = selectedClusterId ? `?cluster_id=${encodeURIComponent(selectedClusterId)}` : '';
         const init = signal ? { signal } : undefined;
-        const [me, ov, cls, props, pols, auds] = await Promise.all([
+        const [me, ov, cls, incs, props, pols, scs, auds] = await Promise.all([
           apiFetch<{ actor_id: string; name?: string; role: string }>('/api/v1/auth/me', token, init),
           apiFetch<HubOverview>('/api/v1/overview', token, init),
           apiFetch<Cluster[]>('/api/v1/clusters', token, init),
+          apiFetch<Incident[]>(`/api/v1/incidents${qs}`, token, init),
           apiFetch<Proposal[]>(`/api/v1/proposals${qs}`, token, init),
           apiFetch<GuardrailPolicy[]>(`/api/v1/policies${qs}`, token, init),
+          apiFetch<SidecarBinding[]>(`/api/v1/sidecars${qs}`, token, init),
           apiFetch<AuditEvent[]>(`/api/v1/audit-events${qs}`, token, init),
         ]);
         if (signal?.aborted) return;
         setPrincipal(me);
         setOverview(ov);
         setClusters(cls);
+        setIncidents(incs);
         setProposals(props);
         setPolicies(pols);
+        setSidecars(scs);
         setAudits(auds);
         setActiveProposalId((prev) => {
           if (props.length === 0) return '';
@@ -182,21 +206,21 @@ export default function App() {
       return {
         clusters: overview.total_clusters,
         healthyAgents: overview.healthy_agents,
-        syncedClusters: overview.synced_clusters,
+        openIncidents: overview.open_incidents,
         pendingProposals: overview.pending_proposals,
-        deniedProposals: overview.denied_proposals,
+        enabledSidecars: overview.enabled_sidecars ?? sidecars.filter((s) => s.enabled).length,
         auditEvents: overview.total_audit_events,
       };
     }
     return {
       clusters: visibleClusters.length,
       healthyAgents: visibleClusters.filter((c) => c.agent_status?.status === 'healthy').length,
-      syncedClusters: visibleClusters.filter((c) => c.argo_binding?.sync_status === 'Synced').length,
+      openIncidents: incidents.filter((i) => i.status !== 'resolved').length,
       pendingProposals: proposals.filter((p) => p.status === 'proposed' || p.status === 'merging').length,
-      deniedProposals: proposals.filter((p) => p.status === 'denied').length,
+      enabledSidecars: sidecars.filter((s) => s.enabled).length,
       auditEvents: audits.length,
     };
-  }, [selectedClusterId, overview, visibleClusters, proposals, audits]);
+  }, [selectedClusterId, overview, visibleClusters, incidents, proposals, sidecars, audits]);
 
   const handleProposalDecision = async (proposalId: string, action: 'approve' | 'reject') => {
     if (busyProposalId) return;
@@ -227,18 +251,72 @@ export default function App() {
     }
   };
 
-  const openManifestModal = async (clusterId: string, kind: 'agent' | 'argo') => {
+  const handleRunIncidentRCA = async (incidentId: string) => {
+    if (busyIncidentId) return;
+    setBusyIncidentId(incidentId);
+    try {
+      const updated = await apiFetch<Incident>(`/api/v1/incidents/${encodeURIComponent(incidentId)}/investigate`, token, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const confPct = updated.rca ? Math.round(updated.rca.confidence * 100) : 0;
+      setBanner({
+        kind: 'ok',
+        text: `RCA completed for ${updated.id} (${updated.rca?.provider || 'hybrid'} · ${confPct}% confidence): ${updated.rca?.recommended_action || 'investigated'}`,
+      });
+      await loadAll();
+    } catch (err: unknown) {
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'RCA investigation failed' });
+    } finally {
+      setBusyIncidentId('');
+    }
+  };
+
+  const handleDisableSidecar = async (sidecarId: string) => {
+    if (busySidecarId) return;
+    setBusySidecarId(sidecarId);
+    try {
+      await apiFetch(`/api/v1/sidecars/${encodeURIComponent(sidecarId)}`, token, { method: 'DELETE' });
+      setBanner({ kind: 'ok', text: `Disabled opt-in workload sidecar ${sidecarId}` });
+      await loadAll();
+    } catch (err: unknown) {
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to disable sidecar' });
+    } finally {
+      setBusySidecarId('');
+    }
+  };
+
+  const openSidecarManifest = async (sidecarId: string) => {
+    try {
+      const res = await apiFetch<{ sidecar: SidecarBinding; manifest: string }>(
+        `/api/v1/sidecars/${encodeURIComponent(sidecarId)}/manifest`,
+        token
+      );
+      setManifestModal({
+        title: `SidecarInject CRD (${res.sidecar.namespace}/${res.sidecar.workload_name})`,
+        yaml: res.manifest,
+      });
+    } catch (err: unknown) {
+      setBanner({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to render SidecarInject YAML' });
+    }
+  };
+
+  const openManifestModal = async (clusterId: string, kind: 'agent' | 'argo' | 'capi') => {
     try {
       const endpoint =
         kind === 'agent'
-          ? `/api/v1/clusters/${clusterId}/agent-manifest`
-          : `/api/v1/clusters/${clusterId}/argo-manifest`;
+          ? `/api/v1/clusters/${encodeURIComponent(clusterId)}/agent-manifest`
+          : kind === 'argo'
+          ? `/api/v1/clusters/${encodeURIComponent(clusterId)}/argo-manifest`
+          : `/api/v1/clusters/${encodeURIComponent(clusterId)}/capi-manifest`;
       const res = await apiFetch<{ manifest: string }>(endpoint, token);
       setManifestModal({
         title:
           kind === 'agent'
             ? `Least-Privilege Cluster Agent Manifest (${clusterNameMap[clusterId] || clusterId})`
-            : `Argo CD AppProject & Application Manifest (${clusterNameMap[clusterId] || clusterId})`,
+            : kind === 'argo'
+            ? `Argo CD AppProject & Application Manifest (${clusterNameMap[clusterId] || clusterId})`
+            : `CAPI Hardened RKE2 ClusterClass & MachineDeployment (${clusterNameMap[clusterId] || clusterId})`,
         yaml: res.manifest,
       });
     } catch (err: unknown) {
@@ -256,7 +334,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-xl font-semibold tracking-tight text-white">OpenCube Control Plane</h1>
-              <p className="text-xs text-slate-400">Safe Agentic GitOps · Multi-Cluster Governance (V1)</p>
+              <p className="text-xs text-slate-400">Policy Autonomy + Hybrid Intelligence (V2)</p>
             </div>
           </div>
 
@@ -324,10 +402,10 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <span className="font-semibold tracking-tight text-white">OpenCube</span>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                    {overview?.hub_mode || 'multi'}-hub · {overview?.version || 'v0.1.0'}
+                    {overview?.hub_mode || 'multi'}-hub · {overview?.version || 'v0.2.0'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-400">Import-First Multi-Cluster Agentic GitOps</p>
+                <p className="text-[11px] text-slate-400">Import-First & CAPI RKE2 · Safe Agentic GitOps</p>
               </div>
             </div>
 
@@ -352,7 +430,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             {canMutate && clusters.length > 0 && (
               <button
                 onClick={() => setShowSignalModal(true)}
@@ -363,13 +441,22 @@ export default function App() {
               </button>
             )}
             {canMutate && (
-              <button
-                onClick={() => setShowImport(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3.5 py-1.5 text-xs font-semibold transition"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Import Cluster
-              </button>
+              <>
+                <button
+                  onClick={() => setShowProvisionCAPI(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/40 text-indigo-300 px-3 py-1.5 text-xs font-semibold transition"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  Provision CAPI (RKE2)
+                </button>
+                <button
+                  onClick={() => setShowImport(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3.5 py-1.5 text-xs font-semibold transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Import Cluster
+                </button>
+              </>
             )}
             <button
               onClick={() => void loadAll()}
@@ -414,22 +501,24 @@ export default function App() {
           </div>
         )}
 
-        {/* KPI Summary Strip (scoped cleanly to selected cluster or fleet overview) */}
+        {/* KPI Summary Strip */}
         <section className="grid grid-cols-2 md:grid-cols-6 gap-3">
           <StatCard label={selectedClusterId ? 'Selected Cluster' : 'Managed Clusters'} value={kpiMetrics.clusters} icon={<Server className="w-4 h-4 text-cyan-400" />} />
           <StatCard label="Healthy Agents" value={kpiMetrics.healthyAgents} icon={<Activity className="w-4 h-4 text-emerald-400" />} />
-          <StatCard label="Argo CD Synced" value={kpiMetrics.syncedClusters} icon={<GitBranch className="w-4 h-4 text-indigo-400" />} />
+          <StatCard label="Open Incidents" value={kpiMetrics.openIncidents} icon={<AlertTriangle className="w-4 h-4 text-orange-400" />} />
           <StatCard label="Pending PRs" value={kpiMetrics.pendingProposals} icon={<GitPullRequest className="w-4 h-4 text-amber-400" />} />
-          <StatCard label="Guardrail Denies" value={kpiMetrics.deniedProposals} icon={<ShieldAlert className="w-4 h-4 text-rose-400" />} />
+          <StatCard label="Opt-In Sidecars" value={kpiMetrics.enabledSidecars} icon={<Cpu className="w-4 h-4 text-indigo-400" />} />
           <StatCard label="Audit Events" value={kpiMetrics.auditEvents} icon={<ScrollText className="w-4 h-4 text-slate-300" />} />
         </section>
 
         {/* Navigation Tabs */}
-        <nav className="flex items-center gap-1 border-b border-slate-800">
+        <nav className="flex flex-wrap items-center gap-1 border-b border-slate-800">
           <TabBtn active={tab === 'clusters'} onClick={() => setTab('clusters')} icon={<Server className="w-4 h-4" />} label={`Clusters (${visibleClusters.length})`} />
-          <TabBtn active={tab === 'proposals'} onClick={() => setTab('proposals')} icon={<GitPullRequest className="w-4 h-4" />} label={`Remediation Proposals (${proposals.length})`} />
+          <TabBtn active={tab === 'incidents'} onClick={() => setTab('incidents')} icon={<Sparkles className="w-4 h-4" />} label={`Incidents & RCA (${incidents.length})`} />
+          <TabBtn active={tab === 'proposals'} onClick={() => setTab('proposals')} icon={<GitPullRequest className="w-4 h-4" />} label={`Proposals (${proposals.length})`} />
           <TabBtn active={tab === 'policies'} onClick={() => setTab('policies')} icon={<Shield className="w-4 h-4" />} label={`Guardrail Policies (${policies.length})`} />
-          <TabBtn active={tab === 'audit'} onClick={() => setTab('audit')} icon={<ScrollText className="w-4 h-4" />} label={`Immutable Audit Trail (${audits.length})`} />
+          <TabBtn active={tab === 'sidecars'} onClick={() => setTab('sidecars')} icon={<Eye className="w-4 h-4" />} label={`Opt-In Sidecars (${sidecars.length})`} />
+          <TabBtn active={tab === 'audit'} onClick={() => setTab('audit')} icon={<ScrollText className="w-4 h-4" />} label={`Audit Trail (${audits.length})`} />
         </nav>
 
         {/* TAB 1: CLUSTERS */}
@@ -438,18 +527,27 @@ export default function App() {
             {visibleClusters.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
                 <Server className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-                <h3 className="text-base font-medium text-slate-200">No Kubernetes clusters imported yet</h3>
+                <h3 className="text-base font-medium text-slate-200">No Kubernetes clusters registered yet</h3>
                 <p className="text-xs text-slate-400 max-w-md mx-auto mt-1 mb-5">
-                  Adopt existing EKS, GKE, AKS, OpenShift, or RKE2 clusters without replacing your monitoring, IdP, or Argo CD instance.
+                  Import existing EKS, GKE, AKS, OpenShift, or RKE2 clusters — or provision a greenfield cluster using the hardened RKE2 Cluster API ClusterClass.
                 </p>
                 {canMutate && (
-                  <button
-                    onClick={() => setShowImport(true)}
-                    className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2 text-xs"
-                  >
-                    <Plus className="w-4 h-4" />
-                    Import Existing Cluster
-                  </button>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      onClick={() => setShowImport(true)}
+                      className="inline-flex items-center gap-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-4 py-2 text-xs"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Import Existing Cluster
+                    </button>
+                    <button
+                      onClick={() => setShowProvisionCAPI(true)}
+                      className="inline-flex items-center gap-2 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-200 font-semibold px-4 py-2 text-xs"
+                    >
+                      <Layers className="w-4 h-4" />
+                      Provision CAPI (RKE2)
+                    </button>
+                  </div>
                 )}
               </div>
             ) : (
@@ -458,12 +556,13 @@ export default function App() {
                   const agentState = c.agent_status?.status || c.status;
                   const monHref = safeHttpUrl(c.monitoring_url);
                   const argoHref = safeHttpUrl(c.argo_binding?.argo_ui_url);
+                  const isCAPI = c.onboarding_path === 'capi';
                   return (
                     <div key={c.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-5 flex flex-col justify-between gap-4">
                       <div>
                         <div className="flex items-start justify-between gap-3">
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <h3 className="text-base font-semibold text-white">{c.name}</h3>
                               <span className="text-[10px] uppercase font-semibold tracking-wider px-2 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
                                 {c.distribution}
@@ -471,6 +570,11 @@ export default function App() {
                               <span className="text-[10px] uppercase px-2 py-0.5 rounded bg-slate-800/70 text-slate-300">
                                 {c.environment}
                               </span>
+                              {isCAPI && (
+                                <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                  CAPI · {c.capi_spec?.infra_provider || 'rke2'}
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs font-mono text-slate-500 mt-0.5">{c.id}</p>
                           </div>
@@ -496,6 +600,18 @@ export default function App() {
                           </div>
                         </div>
 
+                        {isCAPI && c.capi_spec && (
+                          <div className="mt-3 text-[11px] text-indigo-200 bg-indigo-950/30 rounded-lg px-3 py-2 border border-indigo-500/20 flex items-center justify-between">
+                            <span>
+                              ClusterClass <code className="font-mono text-indigo-300">{c.capi_spec.cluster_class_name}</code> ·{' '}
+                              {c.capi_spec.kubernetes_version}
+                            </span>
+                            <span>
+                              {c.capi_spec.control_plane_nodes} CP / {c.capi_spec.worker_nodes} Workers
+                            </span>
+                          </div>
+                        )}
+
                         {c.agent_status && (
                           <div className="mt-3 text-[11px] text-slate-400 flex items-center justify-between bg-slate-950/40 rounded-lg px-3 py-2 border border-slate-800/60">
                             <span>
@@ -508,7 +624,7 @@ export default function App() {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-800/80 text-xs">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {canMutate && (
                             <button
                               onClick={() => openManifestModal(c.id, 'agent')}
@@ -525,6 +641,15 @@ export default function App() {
                             <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
                             Argo App YAML
                           </button>
+                          {isCAPI && (
+                            <button
+                              onClick={() => openManifestModal(c.id, 'capi')}
+                              className="inline-flex items-center gap-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 px-2.5 py-1 text-indigo-200"
+                            >
+                              <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                              CAPI YAML
+                            </button>
+                          )}
                         </div>
                         <div className="flex items-center gap-3">
                           {monHref && (
@@ -557,13 +682,118 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 2: PROPOSALS */}
+        {/* TAB 2: INCIDENTS & HYBRID RCA TIMELINE */}
+        {tab === 'incidents' && (
+          <section className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Incidents & Hybrid Root-Cause Analysis (RCA)</h2>
+                <p className="text-xs text-slate-400">
+                  Deterministic fast-path rules correlate Kubernetes, Prometheus, Alertmanager, OTel, and opt-in sidecar signals; BYO LLM enriches complex incidents strictly at Hub scope.
+                </p>
+              </div>
+            </div>
+
+            {incidents.length === 0 ? (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-10 text-center text-xs text-slate-400">
+                No correlated incidents yet. Simulate or ingest a signal to populate the incident & RCA timeline.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {incidents.map((inc) => {
+                  const monHref = safeHttpUrl(inc.monitoring_url);
+                  const isBusy = busyIncidentId === inc.id;
+                  return (
+                    <div key={inc.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-5 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2 mb-1">
+                            <SeverityPill severity={inc.severity} />
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-semibold border ${
+                                inc.status === 'resolved'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              }`}
+                            >
+                              {inc.status}
+                            </span>
+                            <span className="font-mono text-xs text-slate-400">
+                              {inc.id} · {clusterNameMap[inc.cluster_id] || inc.cluster_id}
+                            </span>
+                            <span className="text-xs text-slate-500">· {inc.signal_count} signal(s)</span>
+                            {inc.proposal_id && (
+                              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                                proposal={inc.proposal_id}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="text-sm font-semibold text-white">{inc.summary || `${inc.signal_type} on ${inc.namespace}/${inc.resource_name}`}</h3>
+                          <div className="text-xs text-slate-400 font-mono mt-0.5">
+                            {inc.resource_kind} {inc.namespace}/{inc.resource_name} · signal={inc.signal_type}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {monHref && (
+                            <a
+                              href={monHref}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-cyan-300"
+                            >
+                              Metrics <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          {canMutate && (
+                            <button
+                              onClick={() => void handleRunIncidentRCA(inc.id)}
+                              disabled={isBusy}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-50 border border-indigo-500/40 text-indigo-200 font-semibold px-3 py-1.5 text-xs transition"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
+                              {isBusy ? 'Analyzing...' : 'Run LLM RCA'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {inc.rca ? (
+                        <div className="rounded-lg bg-slate-950/80 border border-indigo-500/25 p-3.5 text-xs space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-indigo-300 flex items-center gap-1.5">
+                              <Sparkles className="w-3.5 h-3.5" />
+                              RCA ({inc.rca.provider} / {inc.rca.model})
+                            </span>
+                            <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-200 border border-indigo-500/30">
+                              Confidence: {(inc.rca.confidence * 100).toFixed(0)}% · Action: {inc.rca.recommended_action}
+                            </span>
+                          </div>
+                          <p className="text-slate-200">
+                            <strong className="text-slate-300">Root Cause:</strong> {inc.rca.root_cause}
+                          </p>
+                          <p className="text-slate-400">{inc.rca.summary}</p>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-slate-500 italic">
+                          No LLM RCA report attached yet — click &ldquo;Run LLM RCA&rdquo; to analyze correlated signals at Hub scope.
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* TAB 3: PROPOSALS */}
         {tab === 'proposals' && (
           <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-5 space-y-2.5">
               {proposals.length === 0 ? (
                 <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-8 text-center text-xs text-slate-400">
-                  No remediation proposals yet. Emit or ingest a Kubernetes/Prometheus signal to trigger the deterministic rules & Guardrails pipeline.
+                  No remediation proposals yet. Emit or ingest a Kubernetes/Prometheus/Alertmanager/OTel signal to trigger the hybrid rules, LLM & Guardrails pipeline.
                 </div>
               ) : (
                 proposals.map((p) => {
@@ -586,15 +816,19 @@ export default function App() {
                         <ProposalStatusPill status={p.status} />
                       </div>
                       <div className="text-sm font-medium text-white line-clamp-1">{p.title}</div>
-                      <div className="flex items-center gap-2 mt-2 text-[11px] text-slate-400">
+                      <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px] text-slate-400">
                         <SeverityPill severity={p.severity} />
                         <span>
                           {p.namespace}/{p.resource_name}
                         </span>
                         <span>·</span>
-                        <span className="font-mono">
-                          {appCount}/{reqRev} approvals
-                        </span>
+                        {p.effect === 'auto-git' ? (
+                          <span className="font-mono text-emerald-300">auto-git</span>
+                        ) : (
+                          <span className="font-mono">
+                            {appCount}/{reqRev} approvals
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
@@ -617,13 +851,21 @@ export default function App() {
                     <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-6 space-y-5">
                       <div className="flex flex-wrap items-start justify-between gap-4">
                         <div>
-                          <div className="flex items-center gap-2 mb-1">
+                          <div className="flex flex-wrap items-center gap-2 mb-1">
                             <ProposalStatusPill status={selectedProposal.status} />
                             <SeverityPill severity={selectedProposal.severity} />
+                            {typeof selectedProposal.confidence === 'number' && selectedProposal.confidence > 0 && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                                confidence {(selectedProposal.confidence * 100).toFixed(0)}%
+                              </span>
+                            )}
                             <span className="text-xs font-mono text-slate-400">{selectedProposal.id}</span>
                           </div>
                           <h3 className="text-lg font-semibold text-white">{selectedProposal.title}</h3>
                           <p className="text-xs text-slate-300 mt-1">{selectedProposal.rationale}</p>
+                          {selectedProposal.rca_summary && (
+                            <p className="text-xs text-indigo-300 mt-1.5">RCA: {selectedProposal.rca_summary}</p>
+                          )}
                         </div>
 
                         {canMutate && selectedProposal.status === 'proposed' && (
@@ -660,13 +902,20 @@ export default function App() {
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                             <Shield className="w-4 h-4 text-cyan-400" />
-                            Guardrails Evaluation: <code className="text-cyan-300">{selectedProposal.policy_name}</code>
+                            Guardrails Evaluation: <code className="text-cyan-300">{selectedProposal.policy_name}</code> (
+                            <code className="text-emerald-300">{selectedProposal.effect}</code>)
                           </span>
                           <span className="text-slate-400">
-                            Approvals:{' '}
-                            <strong className="text-white">
-                              {approvals.length}/{reqRev}
-                            </strong>
+                            {selectedProposal.effect === 'auto-git' ? (
+                              <strong className="text-emerald-300">Autonomous Git Merge</strong>
+                            ) : (
+                              <>
+                                Approvals:{' '}
+                                <strong className="text-white">
+                                  {approvals.length}/{reqRev}
+                                </strong>
+                              </>
+                            )}
                           </span>
                         </div>
                         <p className="text-slate-300">{selectedProposal.decision_reason}</p>
@@ -719,14 +968,15 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 3: GUARDRAIL POLICIES */}
+        {/* TAB 4: GUARDRAIL POLICIES */}
         {tab === 'policies' && (
           <section className="space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <h2 className="text-sm font-semibold text-white">Active Guardrail Policies</h2>
                 <p className="text-xs text-slate-400">
-                  V1 enforces <code className="text-cyan-300">propose</code> and <code className="text-rose-300">deny</code> only. System namespaces (<code className="text-slate-300">kube-system</code>, <code className="text-slate-300">argocd</code>, <code className="text-slate-300">opencube-system</code>) are protected by default.
+                  V2 supports <code className="text-cyan-300">propose</code>, <code className="text-rose-300">deny</code>, and single-cluster/namespace{' '}
+                  <code className="text-emerald-300">auto-git</code> for explicit allowlisted runbooks above confidence thresholds (cross-cluster auto-git deferred to V3).
                 </p>
               </div>
               {canMutate && (
@@ -749,7 +999,7 @@ export default function App() {
                     <th className="px-4 py-3">Target</th>
                     <th className="px-4 py-3">Effect</th>
                     <th className="px-4 py-3">Priority</th>
-                    <th className="px-4 py-3">Blast Radius Caps</th>
+                    <th className="px-4 py-3">Constraints & Allowlisted Runbooks</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
@@ -766,19 +1016,29 @@ export default function App() {
                       </td>
                       <td className="px-4 py-3">
                         <span
-                          className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${
                             pol.effect === 'deny'
-                              ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                              : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                              : pol.effect === 'auto-git'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
                           }`}
                         >
                           {pol.effect}
                         </span>
                       </td>
                       <td className="px-4 py-3 font-mono">{pol.priority}</td>
-                      <td className="px-4 py-3 text-slate-300">
-                        maxReplicaDelta={pol.constraints.max_replica_delta || 'default'} · reviewers≥
-                        {pol.constraints.required_reviewers || 1}
+                      <td className="px-4 py-3 text-slate-300 space-y-0.5">
+                        <div>
+                          maxReplicaDelta={pol.constraints.max_replica_delta || 'default'} · reviewers≥
+                          {pol.effect === 'auto-git' ? 0 : pol.constraints.required_reviewers || 1}
+                        </div>
+                        {pol.constraints.allowlisted_runbooks && pol.constraints.allowlisted_runbooks.length > 0 && (
+                          <div className="text-[11px] font-mono text-emerald-300">
+                            runbooks=[{pol.constraints.allowlisted_runbooks.join(', ')}] · minConf≥
+                            {(pol.constraints.min_confidence || 0.8).toFixed(2)}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -788,7 +1048,94 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 4: IMMUTABLE AUDIT TRAIL */}
+        {/* TAB 5: OPT-IN WORKLOAD SIDECARS */}
+        {tab === 'sidecars' && (
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-white">Opt-In Workload Observer Sidecars</h2>
+                <p className="text-xs text-slate-400">
+                  Strictly opt-in (<code className="text-cyan-300">opencube.io/sidecar-inject: &quot;true&quot;</code> or explicit binding). Read-only rootfs, drops{' '}
+                  <code>ALL</code> capabilities, zero Git credentials, zero LLM keys.
+                </p>
+              </div>
+              {canMutate && clusters.length > 0 && (
+                <button
+                  onClick={() => setShowSidecarModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-3.5 py-2 text-xs"
+                >
+                  <Plus className="w-4 h-4" />
+                  Enable Workload Sidecar
+                </button>
+              )}
+            </div>
+
+            {sidecars.length === 0 ? (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-10 text-center text-xs text-slate-400">
+                No workload sidecars enabled. Workloads remain 100% unmutated unless explicitly opted in.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {sidecars.map((sb) => (
+                  <div key={sb.id} className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 flex flex-col justify-between gap-3 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-white text-sm">
+                            {sb.namespace}/{sb.workload_name}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300">
+                            {sb.workload_kind}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400 mt-0.5">
+                          {sb.id} · cluster={clusterNameMap[sb.cluster_id] || sb.cluster_id}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-semibold border ${
+                          sb.enabled
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-slate-800 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {sb.enabled ? 'enabled' : 'disabled'}
+                      </span>
+                    </div>
+
+                    <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-2.5 font-mono text-[11px] text-slate-300 flex items-center justify-between">
+                      <span>metrics_port={sb.metrics_port}</span>
+                      <span>log_tail_lines={sb.log_tail_lines}</span>
+                      <span className="text-emerald-300">git=none · llm=none</span>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-800/80">
+                      <button
+                        onClick={() => void openSidecarManifest(sb.id)}
+                        className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-slate-200"
+                      >
+                        <FileCode2 className="w-3.5 h-3.5 text-cyan-400" />
+                        SidecarInject YAML
+                      </button>
+                      {canMutate && sb.enabled && (
+                        <button
+                          onClick={() => void handleDisableSidecar(sb.id)}
+                          disabled={busySidecarId === sb.id}
+                          className="inline-flex items-center gap-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 px-2.5 py-1 text-rose-300"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {busySidecarId === sb.id ? 'Disabling...' : 'Disable'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* TAB 6: IMMUTABLE AUDIT TRAIL */}
         {tab === 'audit' && (
           <section className="space-y-3">
             <div className="flex items-center justify-between">
@@ -849,6 +1196,22 @@ export default function App() {
         />
       )}
 
+      {showProvisionCAPI && canMutate && (
+        <ProvisionCAPIModal
+          token={token}
+          onClose={() => setShowProvisionCAPI(false)}
+          onProvisioned={async (msg, capiManifest) => {
+            setShowProvisionCAPI(false);
+            setBanner({ kind: 'ok', text: msg });
+            await loadAll();
+            setManifestModal({
+              title: 'CAPI Provisioned — Hardened RKE2 ClusterClass & MachineDeployment',
+              yaml: capiManifest,
+            });
+          }}
+        />
+      )}
+
       {showSignalModal && canMutate && clusters.length > 0 && (
         <EmitSignalModal
           token={token}
@@ -866,6 +1229,8 @@ export default function App() {
                 text:
                   proposal.status === 'denied'
                     ? `Guardrails DENIED ${proposal.action} on ${proposal.namespace}/${proposal.resource_name}: ${proposal.decision_reason}`
+                    : proposal.effect === 'auto-git'
+                    ? `Autonomous GitOps (${proposal.policy_name}): merged PR #${proposal.pr_number} (${proposal.status})`
                     : `Created Proposal ${proposal.id} & opened PR #${proposal.pr_number}`,
               });
             }
@@ -881,6 +1246,24 @@ export default function App() {
           onCreated={async (name) => {
             setShowPolicyModal(false);
             setBanner({ kind: 'ok', text: `Applied GuardrailPolicy "${name}"` });
+            await loadAll();
+          }}
+        />
+      )}
+
+      {showSidecarModal && canMutate && clusters.length > 0 && (
+        <EnableSidecarModal
+          token={token}
+          clusters={clusters}
+          defaultClusterId={selectedClusterId || clusters[0].id}
+          onClose={() => setShowSidecarModal(false)}
+          onEnabled={async (sb) => {
+            setShowSidecarModal(false);
+            setTab('sidecars');
+            setBanner({
+              kind: 'ok',
+              text: `Enabled opt-in observer sidecar ${sb.id} for ${sb.namespace}/${sb.workload_name}`,
+            });
             await loadAll();
           }}
         />
@@ -1156,6 +1539,166 @@ function ImportClusterModal({
   );
 }
 
+function ProvisionCAPIModal({
+  token,
+  onClose,
+  onProvisioned,
+}: {
+  token: string;
+  onClose: () => void;
+  onProvisioned: (msg: string, capiManifest: string) => void;
+}) {
+  const [name, setName] = useState('rke2-prod-us');
+  const [infraProvider, setInfraProvider] = useState<'docker' | 'aws' | 'azure' | 'gcp' | 'vsphere'>('docker');
+  const [k8sVersion, setK8sVersion] = useState('v1.31.4+rke2r1');
+  const [cpNodes, setCpNodes] = useState(3);
+  const [workers, setWorkers] = useState(3);
+  const [environment, setEnvironment] = useState('production');
+  const [region, setRegion] = useState('');
+  const [gitProvider, setGitProvider] = useState<'local' | 'github' | 'gitlab'>('local');
+  const [gitTopology, setGitTopology] = useState<'repo-per-cluster' | 'mono-repo' | 'hub-of-hubs'>('repo-per-cluster');
+  const [argoMode, setArgoMode] = useState<'byo' | 'hub-managed'>('hub-managed');
+  const [repoURL, setRepoURL] = useState('https://github.com/acme/rke2-prod-us-gitops');
+  const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setErr('');
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{ cluster: Cluster; capi_manifest_yaml: string }>('/api/v1/clusters/provision', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          environment,
+          infra_provider: infraProvider,
+          kubernetes_version: k8sVersion,
+          control_plane_nodes: Number(cpNodes),
+          worker_nodes: Number(workers),
+          region: region.trim() || undefined,
+          git_provider: gitProvider,
+          git_topology: gitTopology,
+          repo_url: repoURL,
+          argo_mode: argoMode,
+        }),
+      });
+      onProvisioned(
+        `Provisioned CAPI RKE2 cluster "${res.cluster.name}" (${res.cluster.id}) using rke2-hardened-default ClusterClass`,
+        res.capi_manifest_yaml
+      );
+    } catch (ex: unknown) {
+      setErr(ex instanceof Error ? ex.message : 'CAPI provisioning failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-6">
+      <form onSubmit={submit} className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4 text-xs">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-white flex items-center gap-2">
+            <Layers className="w-4 h-4 text-indigo-400" />
+            Provision CAPI Cluster (Hardened RKE2 ClusterClass)
+          </h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+            ✕
+          </button>
+        </div>
+        {err && <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 p-2.5 text-rose-300">{err}</div>}
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-slate-300 mb-1">Cluster Name (DNS-1123)</label>
+            <input value={name} onChange={(e) => setName(e.target.value)} required className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Infrastructure Provider</label>
+            <select value={infraProvider} onChange={(e) => setInfraProvider(e.target.value as typeof infraProvider)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="docker">docker (CAPD)</option>
+              <option value="aws">aws (CAPA)</option>
+              <option value="azure">azure (CAPZ)</option>
+              <option value="gcp">gcp (CAPG)</option>
+              <option value="vsphere">vsphere (CAPV)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">RKE2 / Kubernetes Version</label>
+            <input value={k8sVersion} onChange={(e) => setK8sVersion(e.target.value)} required className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Environment</label>
+            <select value={environment} onChange={(e) => setEnvironment(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="production">production</option>
+              <option value="staging">staging</option>
+              <option value="development">development</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Control-Plane Nodes (odd)</label>
+            <select value={cpNodes} onChange={(e) => setCpNodes(Number(e.target.value))} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value={1}>1 node</option>
+              <option value={3}>3 nodes (HA)</option>
+              <option value={5}>5 nodes</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Worker Nodes</label>
+            <input type="number" min={1} max={500} value={workers} onChange={(e) => setWorkers(Number(e.target.value))} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Region (Optional)</label>
+            <input value={region} onChange={(e) => setRegion(e.target.value)} placeholder="us-east-1" className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Git Bridge Provider</label>
+            <select value={gitProvider} onChange={(e) => setGitProvider(e.target.value as typeof gitProvider)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="local">Local Git Engine (Self-Contained)</option>
+              <option value="github">GitHub App</option>
+              <option value="gitlab">GitLab Integration</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Git Topology</label>
+            <select value={gitTopology} onChange={(e) => setGitTopology(e.target.value as typeof gitTopology)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="repo-per-cluster">repo-per-cluster (Recommended)</option>
+              <option value="mono-repo">mono-repo</option>
+              <option value="hub-of-hubs">hub-of-hubs</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Argo CD Mode</label>
+            <select value={argoMode} onChange={(e) => setArgoMode(e.target.value as typeof argoMode)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="hub-managed">Hub-Managed Argo CD</option>
+              <option value="byo">BYO Existing Argo CD</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-slate-300 mb-1">Bound GitOps Repository URL</label>
+          <input value={repoURL} onChange={(e) => setRepoURL(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-slate-300 hover:bg-slate-800">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-slate-950 font-semibold px-4 py-2"
+          >
+            {submitting ? 'Provisioning...' : 'Provision RKE2 Cluster'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function EmitSignalModal({
   token,
   clusters,
@@ -1286,20 +1829,62 @@ function CreatePolicyModal({
   onClose: () => void;
   onCreated: (name: string) => void;
 }) {
-  const [name, setName] = useState('freeze-pci-namespace');
-  const [scope, setScope] = useState<'global' | 'cluster' | 'namespace'>('namespace');
+  const hasClusters = clusters.length > 0;
+  const [name, setName] = useState(hasClusters ? 'payments-auto-git-memory' : 'global-propose-guardrail');
+  const [scope, setScope] = useState<'global' | 'cluster' | 'namespace'>(hasClusters ? 'namespace' : 'global');
   const [clusterId, setClusterId] = useState(clusters[0]?.id || '');
-  const [namespace, setNamespace] = useState('pci-vault');
-  const [effect, setEffect] = useState<'deny' | 'propose'>('deny');
+  const [namespace, setNamespace] = useState('payments');
+  const [effect, setEffect] = useState<'deny' | 'propose' | 'auto-git'>(hasClusters ? 'auto-git' : 'propose');
   const [priority, setPriority] = useState(300);
   const [maxReplicaDelta, setMaxReplicaDelta] = useState(2);
   const [requiredReviewers, setRequiredReviewers] = useState(2);
+  const [selectedRunbooks, setSelectedRunbooks] = useState<string[]>(['rightsize-memory', 'scale-replicas']);
+  const [minConfidence, setMinConfidence] = useState(0.85);
+  const [requireSignedRunbook, setRequireSignedRunbook] = useState(true);
   const [err, setErr] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const handleEffectChange = (nextEffect: 'deny' | 'propose' | 'auto-git') => {
+    setEffect(nextEffect);
+    if (nextEffect === 'auto-git') {
+      if (scope === 'global') {
+        setScope('namespace');
+      }
+      if (!clusterId && clusters[0]?.id) {
+        setClusterId(clusters[0].id);
+      }
+    }
+  };
+
+  const handleScopeChange = (nextScope: 'global' | 'cluster' | 'namespace') => {
+    setScope(nextScope);
+    if (nextScope !== 'global' && !clusterId && clusters[0]?.id) {
+      setClusterId(clusters[0].id);
+    }
+  };
+
+  const toggleRunbook = (rb: string) => {
+    setSelectedRunbooks((prev) => (prev.includes(rb) ? prev.filter((x) => x !== rb) : [...prev, rb]));
+  };
+
+  const missingClusterForPolicy =
+    (effect === 'auto-git' && !clusterId) || (scope === 'cluster' && !clusterId);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (effect === 'auto-git' && !clusterId) {
+      setErr('auto-git policies require a target cluster (import or provision a cluster first).');
+      return;
+    }
+    if (scope === 'cluster' && !clusterId) {
+      setErr('cluster-scoped policies require a target cluster.');
+      return;
+    }
+    if (effect === 'auto-git' && selectedRunbooks.length === 0) {
+      setErr('auto-git policies require at least one allowlisted runbook.');
+      return;
+    }
     setErr('');
     setSubmitting(true);
     try {
@@ -1315,7 +1900,10 @@ function CreatePolicyModal({
           effect,
           constraints: {
             max_replica_delta: Number(maxReplicaDelta),
-            required_reviewers: Number(requiredReviewers),
+            required_reviewers: effect === 'auto-git' ? 0 : Number(requiredReviewers),
+            allowlisted_runbooks: effect === 'auto-git' ? selectedRunbooks : undefined,
+            min_confidence: effect === 'auto-git' ? Number(minConfidence) : undefined,
+            require_signed_runbook: effect === 'auto-git' ? requireSignedRunbook : undefined,
           },
         }),
       });
@@ -1343,45 +1931,106 @@ function CreatePolicyModal({
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-slate-300 mb-1">Scope</label>
-            <select value={scope} onChange={(e) => setScope(e.target.value as typeof scope)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
-              <option value="global">global</option>
-              <option value="cluster">cluster</option>
-              <option value="namespace">namespace</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-slate-300 mb-1">Effect (V1 Boundary)</label>
-            <select value={effect} onChange={(e) => setEffect(e.target.value as typeof effect)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+            <label className="block text-slate-300 mb-1">Effect (V2 Autonomy)</label>
+            <select value={effect} onChange={(e) => handleEffectChange(e.target.value as typeof effect)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
               <option value="propose">propose (Open Git PR)</option>
+              <option value="auto-git" disabled={!hasClusters}>
+                auto-git (Allowlisted Autonomous Merge)
+              </option>
               <option value="deny">deny (Block Action)</option>
             </select>
           </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Scope</label>
+            <select value={scope} onChange={(e) => handleScopeChange(e.target.value as typeof scope)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              {effect !== 'auto-git' && <option value="global">global</option>}
+              <option value="cluster" disabled={!hasClusters}>cluster</option>
+              <option value="namespace">namespace</option>
+            </select>
+          </div>
         </div>
-        <div className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-slate-400 flex items-center gap-2">
-          <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+
+        <div className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-slate-300 flex items-start gap-2">
+          <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
           <span>
-            <code>auto-git</code> autonomous merges are disabled by design in OpenCube V1 (scheduled for V2).
+            <strong>V2 Safety Boundary (§14.2):</strong> <code>auto-git</code> is restricted to single-cluster or single-namespace scope with explicit allowlisted runbooks and a bound cluster. Cross-cluster <code>auto-git</code> is deferred to V3.
           </span>
         </div>
+
         {scope !== 'global' && (
           <div>
-            <label className="block text-slate-300 mb-1">Cluster</label>
-            <select value={clusterId} onChange={(e) => setClusterId(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
-              {clusters.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+            <label className="block text-slate-300 mb-1">
+              Cluster {effect === 'auto-git' || scope === 'cluster' ? '(Required)' : '(Optional)'}
+            </label>
+            {hasClusters ? (
+              <select
+                value={clusterId}
+                onChange={(e) => setClusterId(e.target.value)}
+                required={effect === 'auto-git' || scope === 'cluster'}
+                className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white"
+              >
+                {scope === 'namespace' && effect !== 'auto-git' && <option value="">All clusters</option>}
+                {clusters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-300">
+                No clusters registered yet. Import or provision a cluster to target a specific cluster or enable <code>auto-git</code>.
+              </div>
+            )}
           </div>
         )}
         {scope === 'namespace' && (
           <div>
             <label className="block text-slate-300 mb-1">Target Namespace</label>
-            <input value={namespace} onChange={(e) => setNamespace(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+            <input value={namespace} onChange={(e) => setNamespace(e.target.value)} required className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
           </div>
         )}
+
+        {effect === 'auto-git' && (
+          <div className="rounded-lg bg-emerald-950/20 border border-emerald-500/30 p-3 space-y-2.5">
+            <div className="font-medium text-emerald-300">Allowlisted Runbooks (Required)</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {KNOWN_RUNBOOKS.map((rb) => (
+                <label key={rb} className="flex items-center gap-1.5 text-[11px] font-mono text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={selectedRunbooks.includes(rb)}
+                    onChange={() => toggleRunbook(rb)}
+                    className="rounded border-slate-700"
+                  />
+                  {rb}
+                </label>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-slate-300 mb-1">Min Confidence (0–1)</label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0.5}
+                  max={1}
+                  value={minConfidence}
+                  onChange={(e) => setMinConfidence(Number(e.target.value))}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-white font-mono"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-slate-200 pt-5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requireSignedRunbook}
+                  onChange={(e) => setRequireSignedRunbook(e.target.checked)}
+                />
+                Require signed runbook
+              </label>
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-3 gap-2">
           <div>
             <label className="block text-slate-300 mb-1">Priority</label>
@@ -1393,7 +2042,13 @@ function CreatePolicyModal({
           </div>
           <div>
             <label className="block text-slate-300 mb-1">Min Reviewers</label>
-            <input type="number" value={requiredReviewers} onChange={(e) => setRequiredReviewers(Number(e.target.value))} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-white" />
+            <input
+              type="number"
+              disabled={effect === 'auto-git'}
+              value={effect === 'auto-git' ? 0 : requiredReviewers}
+              onChange={(e) => setRequiredReviewers(Number(e.target.value))}
+              className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-white disabled:opacity-50"
+            />
           </div>
         </div>
         <div className="flex justify-end gap-2 pt-2">
@@ -1402,10 +2057,126 @@ function CreatePolicyModal({
           </button>
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || missingClusterForPolicy}
             className="rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold px-4 py-2"
           >
             {submitting ? 'Applying...' : 'Apply Policy'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function EnableSidecarModal({
+  token,
+  clusters,
+  defaultClusterId,
+  onClose,
+  onEnabled,
+}: {
+  token: string;
+  clusters: Cluster[];
+  defaultClusterId: string;
+  onClose: () => void;
+  onEnabled: (sb: SidecarBinding) => void;
+}) {
+  const [clusterId, setClusterId] = useState(defaultClusterId);
+  const [namespace, setNamespace] = useState('payments');
+  const [workloadKind, setWorkloadKind] = useState<'Deployment' | 'StatefulSet' | 'DaemonSet'>('Deployment');
+  const [workloadName, setWorkloadName] = useState('checkout-api');
+  const [metricsPort, setMetricsPort] = useState(9090);
+  const [logTailLines, setLogTailLines] = useState(200);
+  const [err, setErr] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setErr('');
+    setSubmitting(true);
+    try {
+      const sb = await apiFetch<SidecarBinding>('/api/v1/sidecars', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          cluster_id: clusterId,
+          namespace,
+          workload_kind: workloadKind,
+          workload_name: workloadName,
+          metrics_port: Number(metricsPort),
+          log_tail_lines: Number(logTailLines),
+        }),
+      });
+      onEnabled(sb);
+    } catch (ex: unknown) {
+      setErr(ex instanceof Error ? ex.message : 'Failed to enable sidecar');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-6">
+      <form onSubmit={submit} className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 text-xs">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-white flex items-center gap-2">
+            <Eye className="w-4 h-4 text-cyan-400" />
+            Enable Opt-In Workload Sidecar
+          </h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-white">
+            ✕
+          </button>
+        </div>
+        {err && <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 p-2.5 text-rose-300">{err}</div>}
+        <div>
+          <label className="block text-slate-300 mb-1">Cluster</label>
+          <select value={clusterId} onChange={(e) => setClusterId(e.target.value)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+            {clusters.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name} ({c.id})
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-slate-300 mb-1">Namespace</label>
+            <input value={namespace} onChange={(e) => setNamespace(e.target.value)} required className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Workload Kind</label>
+            <select value={workloadKind} onChange={(e) => setWorkloadKind(e.target.value as typeof workloadKind)} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white">
+              <option value="Deployment">Deployment</option>
+              <option value="StatefulSet">StatefulSet</option>
+              <option value="DaemonSet">DaemonSet</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Workload Name</label>
+            <input value={workloadName} onChange={(e) => setWorkloadName(e.target.value)} required className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+          <div>
+            <label className="block text-slate-300 mb-1">Metrics Port</label>
+            <input type="number" min={1} max={65535} value={metricsPort} onChange={(e) => setMetricsPort(Number(e.target.value))} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+          </div>
+        </div>
+        <div>
+          <label className="block text-slate-300 mb-1">Log Tail Buffer Lines</label>
+          <input type="number" min={1} max={5000} value={logTailLines} onChange={(e) => setLogTailLines(Number(e.target.value))} className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono" />
+        </div>
+        <div className="rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-[11px] text-slate-400">
+          Injected container runs non-root with <code>readOnlyRootFilesystem: true</code>, drops <code>ALL</code> Linux capabilities, and receives zero Git or LLM credentials.
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" onClick={onClose} className="rounded-lg px-4 py-2 text-slate-300 hover:bg-slate-800">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold px-4 py-2"
+          >
+            {submitting ? 'Enabling...' : 'Enable Sidecar'}
           </button>
         </div>
       </form>

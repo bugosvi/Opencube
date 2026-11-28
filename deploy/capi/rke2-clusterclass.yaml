@@ -1,0 +1,77 @@
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: ClusterClass
+metadata:
+  name: rke2-hardened-default
+  namespace: opencube-clusters
+  labels:
+    opencube.io/managed-by: opencube-hub
+    opencube.io/distro: rke2
+spec:
+  infrastructure:
+    ref:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+      kind: DockerClusterTemplate
+      name: rke2-hardened-default-docker-cluster
+      namespace: opencube-clusters
+  controlPlane:
+    ref:
+      apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+      kind: RKE2ControlPlaneTemplate
+      name: rke2-hardened-default-cp-template
+      namespace: opencube-clusters
+    machineInfrastructure:
+      ref:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: DockerMachineTemplate
+        name: rke2-hardened-default-docker-cp-machine
+        namespace: opencube-clusters
+  workers:
+    machineDeployments:
+      - class: default-worker
+        template:
+          bootstrap:
+            ref:
+              apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+              kind: RKE2ConfigTemplate
+              name: rke2-hardened-default-worker-bootstrap
+              namespace: opencube-clusters
+          infrastructure:
+            ref:
+              apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+              kind: DockerMachineTemplate
+              name: rke2-hardened-default-docker-worker-machine
+              namespace: opencube-clusters
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: RKE2ControlPlaneTemplate
+metadata:
+  name: rke2-hardened-default-cp-template
+  namespace: opencube-clusters
+spec:
+  template:
+    spec:
+      serverConfig:
+        cisProfile: cis
+        secretsEncryption: true
+        kubeAPIServerExtraArgs:
+          - anonymous-auth=false
+          - audit-log-maxage=30
+      agentConfig:
+        cisProfile: cis
+        protectKernelDefaults: true
+      rolloutStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxSurge: 1
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: RKE2ConfigTemplate
+metadata:
+  name: rke2-hardened-default-worker-bootstrap
+  namespace: opencube-clusters
+spec:
+  template:
+    spec:
+      agentConfig:
+        cisProfile: cis
+        protectKernelDefaults: true

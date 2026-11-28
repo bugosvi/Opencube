@@ -55,7 +55,7 @@ func NewRuntime(cfg Config) *Runtime {
 		cfg.PollInterval = 15 * time.Second
 	}
 	if cfg.Version == "" {
-		cfg.Version = "v0.1.0"
+		cfg.Version = "v0.2.0"
 	}
 	if cfg.AgentID == "" {
 		cfg.AgentID = "agent-" + cfg.ClusterID

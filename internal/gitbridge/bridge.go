@@ -61,8 +61,8 @@ func enforceBindingBoundary(binding *domain.GitBinding, proposal *domain.Proposa
 	if proposal.ClusterID == "" || binding.ClusterID != proposal.ClusterID {
 		return fmt.Errorf("git bridge boundary violation: proposal cluster %q does not match git binding cluster %q", proposal.ClusterID, binding.ClusterID)
 	}
-	if proposal.Effect != domain.PolicyEffectPropose {
-		return fmt.Errorf("git bridge V1 boundary: only 'propose' effect may open PRs (got %q)", proposal.Effect)
+	if proposal.Effect != domain.PolicyEffectPropose && proposal.Effect != domain.PolicyEffectAutoGit {
+		return fmt.Errorf("git bridge boundary: only 'propose' or 'auto-git' effect may open PRs (got %q)", proposal.Effect)
 	}
 	if err := domain.ValidateRelativePath(proposal.FilePath); err != nil {
 		return fmt.Errorf("invalid proposal file_path: %w", err)
@@ -191,7 +191,7 @@ func (b *Bridge) MergeProposalPR(ctx context.Context, binding *domain.GitBinding
 		return "", errors.New("git binding mismatch on merge")
 	}
 	if strings.TrimSpace(approvedBy) == "" {
-		return "", errors.New("human approver identity is required in V1")
+		return "", errors.New("approver or guardrails auto-git identity is required")
 	}
 	switch binding.Provider {
 	case domain.GitProviderLocal:
@@ -222,6 +222,13 @@ func (b *Bridge) CloseProposalPR(ctx context.Context, binding *domain.GitBinding
 }
 
 func prBodyMarkdown(p *domain.Proposal) string {
+	extra := ""
+	if p.Confidence > 0 {
+		extra += fmt.Sprintf("- **Confidence:** %.2f\n", p.Confidence)
+	}
+	if strings.TrimSpace(p.RCASummary) != "" {
+		extra += fmt.Sprintf("\n### Root-Cause Analysis Summary\n%s\n", p.RCASummary)
+	}
 	return fmt.Sprintf(`## OpenCube Safe Remediation Proposal (%s)
 
 - **Cluster:** %s
@@ -231,10 +238,10 @@ func prBodyMarkdown(p *domain.Proposal) string {
 - **Guardrail Policy:** %s (%s) — effect: %s
 - **Required Reviewers:** %d
 - **Initiating Actor:** %s
-
+%s
 ### Rationale
 %s
-`, p.ID, p.ClusterID, p.ResourceKind, p.ResourceName, p.Namespace, p.RuleID, p.Action, p.Severity, p.PolicyName, p.PolicyID, p.Effect, p.RequiredReviewers, p.ActorID, p.Rationale)
+`, p.ID, p.ClusterID, p.ResourceKind, p.ResourceName, p.Namespace, p.RuleID, p.Action, p.Severity, p.PolicyName, p.PolicyID, p.Effect, p.RequiredReviewers, p.ActorID, extra, p.Rationale)
 }
 
 // --- Local Git Repository Provider (real git branches, commits, and merges) ---
@@ -459,7 +466,22 @@ func (b *Bridge) mergeLocalPR(ctx context.Context, binding *domain.GitBinding, p
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(shaOut), nil
+	mergedSHA := strings.TrimSpace(shaOut)
+	if p.PRNumber > 0 {
+		prDir := filepath.Join(repoPath, ".git", "opencube-prs")
+		_ = os.MkdirAll(prDir, 0o755)
+		meta, _ := json.MarshalIndent(map[string]any{
+			"pr_number":        p.PRNumber,
+			"proposal_id":      p.ID,
+			"branch":           p.GitBranch,
+			"base":             baseBranch,
+			"merge_commit_sha": mergedSHA,
+			"state":            "merged",
+			"approved_by":      approvedBy,
+		}, "", "  ")
+		_ = os.WriteFile(filepath.Join(prDir, fmt.Sprintf("%d.json", p.PRNumber)), meta, 0o644)
+	}
+	return mergedSHA, nil
 }
 
 func (b *Bridge) closeLocalPR(_ context.Context, binding *domain.GitBinding, p *domain.Proposal, rejectedBy string) error {

@@ -217,9 +217,23 @@ func (p *PrometheusAdapter) PollBaselineSignals(ctx context.Context, clusterID, 
 	return out, nil
 }
 
+func isLowerAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
 func inferDeploymentFromPodName(pod string) string {
 	parts := strings.Split(pod, "-")
-	if len(parts) >= 3 && len(parts[len(parts)-1]) == 5 {
+	if len(parts) >= 3 && len(parts[len(parts)-1]) == 5 && isLowerAlnum(parts[len(parts)-1]) &&
+		len(parts[len(parts)-2]) >= 8 && len(parts[len(parts)-2]) <= 10 && isLowerAlnum(parts[len(parts)-2]) {
 		return strings.Join(parts[:len(parts)-2], "-")
 	}
 	return pod

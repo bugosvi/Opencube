@@ -9,6 +9,7 @@ export interface HubOverview {
   denied_proposals: number;
   synced_proposals: number;
   active_policies: number;
+  enabled_sidecars: number;
   total_audit_events: number;
 }
 
@@ -47,16 +48,28 @@ export interface ArgoBinding {
   argo_ui_url?: string;
 }
 
+export interface CAPIClusterSpec {
+  infra_provider: 'aws' | 'azure' | 'gcp' | 'vsphere' | 'docker' | string;
+  kubernetes_version: string;
+  control_plane_nodes: number;
+  worker_nodes: number;
+  region?: string;
+  instance_type?: string;
+  cluster_class_name: string;
+  namespace?: string;
+}
+
 export interface Cluster {
   id: string;
   name: string;
   distribution: string;
   environment: string;
   api_server_url?: string;
-  onboarding_path: string;
+  onboarding_path: 'import' | 'capi' | string;
   monitoring_url?: string;
   prometheus_url?: string;
   status: string;
+  capi_spec?: CAPIClusterSpec;
   created_at: string;
   agent_status?: AgentStatus;
   git_binding?: GitBinding;
@@ -71,14 +84,61 @@ export interface GuardrailPolicy {
   cluster_id?: string;
   namespace?: string;
   priority: number;
-  effect: 'deny' | 'propose';
+  effect: 'deny' | 'propose' | 'auto-git';
   constraints: {
     max_replica_delta?: number;
     max_namespaces?: number;
     allowlisted_namespaces?: string[];
     required_reviewers?: number;
+    allowed_start_utc?: string;
+    allowed_end_utc?: string;
+    allowlisted_runbooks?: string[];
+    min_confidence?: number;
+    require_signed_runbook?: boolean;
   };
   escalation?: string;
+}
+
+export interface RCAReport {
+  root_cause: string;
+  confidence: number;
+  recommended_action: string;
+  summary: string;
+  provider: string;
+  model: string;
+  analyzed_at: string;
+}
+
+export interface Incident {
+  id: string;
+  cluster_id: string;
+  summary: string;
+  severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
+  status: 'open' | 'proposed' | 'resolved' | string;
+  namespace: string;
+  resource_kind: string;
+  resource_name: string;
+  signal_type: string;
+  signal_count: number;
+  monitoring_url?: string;
+  proposal_id?: string;
+  rca?: RCAReport;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SidecarBinding {
+  id: string;
+  cluster_id: string;
+  namespace: string;
+  workload_kind: 'Deployment' | 'StatefulSet' | 'DaemonSet' | string;
+  workload_name: string;
+  enabled: boolean;
+  metrics_port: number;
+  log_tail_lines: number;
+  service_account?: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Proposal {
@@ -93,6 +153,8 @@ export interface Proposal {
   resource_kind: string;
   resource_name: string;
   severity: 'info' | 'low' | 'medium' | 'high' | 'critical';
+  confidence?: number;
+  rca_summary?: string;
   replica_delta?: number;
   file_path: string;
   unified_diff: string;

@@ -75,4 +75,12 @@ func TestNormalizeK8sEventAndPrometheusAdapter(t *testing.T) {
 	if _, err := NewPrometheusAdapter(errProm.Client()).PollBaselineSignals(context.Background(), "cls-1", "system:agent:cls-1", errProm.URL, ""); err == nil {
 		t.Fatalf("expected error on Prometheus HTTP 503")
 	}
+
+	// Verify inferDeploymentFromPodName does NOT falsely strip names like "my-app-cache"
+	if got := inferDeploymentFromPodName("my-app-cache"); got != "my-app-cache" {
+		t.Fatalf("expected my-app-cache not to be stripped, got %q", got)
+	}
+	if got := inferDeploymentFromPodName("checkout-api-7b9d85c4f-k9m2z"); got != "checkout-api" {
+		t.Fatalf("expected checkout-api from RS pod name, got %q", got)
+	}
 }

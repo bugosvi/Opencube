@@ -18,10 +18,13 @@ var DefaultProtectedNamespaces = map[string]bool{
 	"cert-manager":      true,
 }
 
+const DefaultMinAutoGitConfidence = 0.80
+
 type CandidateAction struct {
 	ClusterID      string
 	ClusterLabels  map[string]string
 	SignalType     string
+	RuleID         string
 	Action         string
 	Namespace      string
 	NamespaceCount int
@@ -29,6 +32,8 @@ type CandidateAction struct {
 	ResourceName   string
 	Severity       domain.Severity
 	ReplicaDelta   int
+	Confidence     float64
+	SignedRunbook  bool
 }
 
 type Decision struct {
@@ -76,13 +81,13 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		}
 	}
 
-	// Sort: higher priority wins; on tie, deny beats propose (safety-first).
+	// Sort: higher priority wins; on tie, stricter effect wins (deny > propose > auto-git).
 	for i := 0; i < len(matched); i++ {
 		for j := i + 1; j < len(matched); j++ {
 			swap := false
 			if matched[j].Priority > matched[i].Priority {
 				swap = true
-			} else if matched[j].Priority == matched[i].Priority && matched[j].Effect == domain.PolicyEffectDeny && matched[i].Effect != domain.PolicyEffectDeny {
+			} else if matched[j].Priority == matched[i].Priority && effectSafetyRank(matched[j].Effect) > effectSafetyRank(matched[i].Effect) {
 				swap = true
 			}
 			if swap {
@@ -103,12 +108,12 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 				Reason:     fmt.Sprintf("namespace %q is a protected system namespace and not allowlisted", c.Namespace),
 			}
 		}
-		reviewers := defaultReviewersForSeverity(c.Severity, 1)
+		reviewers := DefaultReviewersForSeverity(c.Severity, 1)
 		return Decision{
 			Effect:            domain.PolicyEffectPropose,
 			PolicyID:          "builtin-default-propose-only",
 			PolicyName:        "builtin-default-propose-only",
-			Reason:            "no explicit policy matched; applying V1 safe default (propose-only via Git PR)",
+			Reason:            "no explicit policy matched; applying safe default (propose-only via Git PR)",
 			RequiredReviewers: reviewers,
 		}
 	}
@@ -154,6 +159,75 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		}
 	}
 
+	reviewers := DefaultReviewersForSeverity(c.Severity, winner.Constraints.RequiredReviewers)
+
+	if winner.Effect == domain.PolicyEffectAutoGit {
+		// V2 Safety Boundary (Spec §14.2): cross-cluster auto-git is deferred to V3.
+		if (winner.Scope != domain.PolicyScopeCluster && winner.Scope != domain.PolicyScopeNamespace) || strings.TrimSpace(winner.ClusterID) == "" {
+			return Decision{
+				Effect:            domain.PolicyEffectPropose,
+				PolicyID:          winner.ID,
+				PolicyName:        winner.Name,
+				Reason:            fmt.Sprintf("policy %q uses cross-cluster scope %q (cluster_id=%q); clamped to 'propose' by OpenCube V2 safety boundary (cross-cluster auto-git deferred to V3)", winner.Name, winner.Scope, winner.ClusterID),
+				RequiredReviewers: reviewers,
+			}
+		}
+
+		if !matchesAllowlistedRunbook(winner.Constraints.AllowlistedRunbooks, c.Action, c.RuleID) {
+			return Decision{
+				Effect:            domain.PolicyEffectPropose,
+				PolicyID:          winner.ID,
+				PolicyName:        winner.Name,
+				Reason:            fmt.Sprintf("action %q (rule %q) is not in policy %q allowlisted_runbooks; downgraded to 'propose' for human review", c.Action, c.RuleID, winner.Name),
+				RequiredReviewers: reviewers,
+			}
+		}
+
+		if winner.Constraints.RequireSignedRunbook && !c.SignedRunbook {
+			return Decision{
+				Effect:            domain.PolicyEffectPropose,
+				PolicyID:          winner.ID,
+				PolicyName:        winner.Name,
+				Reason:            fmt.Sprintf("policy %q requires a signed runbook; downgraded to 'propose' for human review", winner.Name),
+				RequiredReviewers: reviewers,
+			}
+		}
+
+		if winner.Constraints.AllowedStartUTC != "" && winner.Constraints.AllowedEndUTC != "" {
+			if !inUTCWindow(now, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC) {
+				return Decision{
+					Effect:            domain.PolicyEffectPropose,
+					PolicyID:          winner.ID,
+					PolicyName:        winner.Name,
+					Reason:            fmt.Sprintf("current UTC time %s is outside policy %q auto-git window %s–%s; downgraded to 'propose' for human review", now.Format("15:04"), winner.Name, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC),
+					RequiredReviewers: reviewers,
+				}
+			}
+		}
+
+		minConf := winner.Constraints.MinConfidence
+		if minConf <= 0 {
+			minConf = DefaultMinAutoGitConfidence
+		}
+		if c.Confidence < minConf {
+			return Decision{
+				Effect:            domain.PolicyEffectPropose,
+				PolicyID:          winner.ID,
+				PolicyName:        winner.Name,
+				Reason:            fmt.Sprintf("confidence %.2f is below policy %q min_confidence threshold %.2f; escalated to 'propose' for human review", c.Confidence, winner.Name, minConf),
+				RequiredReviewers: reviewers,
+			}
+		}
+
+		return Decision{
+			Effect:            domain.PolicyEffectAutoGit,
+			PolicyID:          winner.ID,
+			PolicyName:        winner.Name,
+			Reason:            fmt.Sprintf("approved for autonomous GitOps merge by GuardrailPolicy %q (allowlisted runbook, confidence %.2f >= %.2f)", winner.Name, c.Confidence, minConf),
+			RequiredReviewers: 0,
+		}
+	}
+
 	if winner.Constraints.AllowedStartUTC != "" && winner.Constraints.AllowedEndUTC != "" {
 		if !inUTCWindow(now, winner.Constraints.AllowedStartUTC, winner.Constraints.AllowedEndUTC) {
 			return Decision{
@@ -165,12 +239,9 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 		}
 	}
 
-	reviewers := defaultReviewersForSeverity(c.Severity, winner.Constraints.RequiredReviewers)
-
-	// V1 hard boundary: only deny and propose are active in V1; auto-git is clamped to propose.
 	reason := fmt.Sprintf("allowed as Git PR proposal by GuardrailPolicy %q", winner.Name)
 	if winner.Effect != domain.PolicyEffectPropose {
-		reason = fmt.Sprintf("policy %q requested %q; clamped to 'propose' by OpenCube V1 safety boundary", winner.Name, winner.Effect)
+		reason = fmt.Sprintf("policy %q requested %q; clamped to 'propose' by OpenCube V2 safety boundary", winner.Name, winner.Effect)
 	}
 
 	return Decision{
@@ -182,7 +253,41 @@ func (e *Engine) Evaluate(policies []domain.GuardrailPolicy, c CandidateAction, 
 	}
 }
 
-func defaultReviewersForSeverity(sev domain.Severity, configured int) int {
+func effectSafetyRank(e domain.PolicyEffect) int {
+	switch e {
+	case domain.PolicyEffectDeny:
+		return 3
+	case domain.PolicyEffectPropose:
+		return 2
+	case domain.PolicyEffectAutoGit:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func matchesAllowlistedRunbook(allowlist []string, action, ruleID string) bool {
+	if len(allowlist) == 0 {
+		return false
+	}
+	action = strings.TrimSpace(action)
+	ruleID = strings.TrimSpace(ruleID)
+	for _, entry := range allowlist {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || entry == "*" {
+			continue
+		}
+		if action != "" && strings.EqualFold(entry, action) {
+			return true
+		}
+		if ruleID != "" && strings.EqualFold(entry, ruleID) {
+			return true
+		}
+	}
+	return false
+}
+
+func DefaultReviewersForSeverity(sev domain.Severity, configured int) int {
 	minRev := 1
 	if sev == domain.SeverityHigh || sev == domain.SeverityCritical {
 		minRev = 2

@@ -46,6 +46,7 @@ func main() {
 		newClusterCmd(),
 		newPolicyCmd(),
 		newAgentCmd(),
+		newSidecarCmd(),
 		newSignalCmd(),
 		newIncidentCmd(),
 		newProposalCmd(),
@@ -129,7 +130,7 @@ func apiCall(method, apiPath string, reqBody any, respOut any) error {
 	if cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 35 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("request %s %s failed: %w", method, fullURL, err)
@@ -229,7 +230,7 @@ func newStatusCmd() *cobra.Command {
 			fmt.Printf("OpenCube Hub %s (mode: %s)\n", ov.Version, ov.HubMode)
 			fmt.Printf("Clusters: %d (Healthy Agents: %d, Argo Synced: %d)\n", ov.TotalClusters, ov.HealthyAgents, ov.SyncedClusters)
 			fmt.Printf("Incidents: %d open | Proposals: %d pending, %d synced, %d denied\n", ov.OpenIncidents, ov.PendingProposals, ov.SyncedProposals, ov.DeniedProposals)
-			fmt.Printf("Guardrail Policies: %d | Immutable Audit Events: %d\n", ov.ActivePolicies, ov.TotalAuditEvents)
+			fmt.Printf("Guardrail Policies: %d | Enabled Sidecars: %d | Immutable Audit Events: %d\n", ov.ActivePolicies, ov.EnabledSidecars, ov.TotalAuditEvents)
 			return nil
 		},
 	}
@@ -389,7 +390,91 @@ func newClusterCmd() *cobra.Command {
 		},
 	}
 
-	clusterCmd.AddCommand(importCmd, listCmd, getCmd, deleteCmd, manifestCmd)
+	capiManifestCmd := &cobra.Command{
+		Use:   "capi-manifest <id-or-name>",
+		Short: "Render CAPI + hardened RKE2 ClusterClass manifests for a CAPI-provisioned cluster",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res struct {
+				ClusterID string `json:"cluster_id"`
+				Manifest  string `json:"manifest"`
+			}
+			if err := apiCall(http.MethodGet, "/api/v1/clusters/"+url.PathEscape(args[0])+"/capi-manifest", nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Print(res.Manifest)
+			return nil
+		},
+	}
+
+	var provInfra, provK8sVer, provEnv, provRegion, provInstanceType, provClusterClass, provCAPINamespace, provGitProvider, provGitTopology, provRepoURL, provBaseBranch, provManifestRoot, provArgoMode, provArgoURL, provArgoApp, provMonURL, provPromURL string
+	var provWorkers, provCPNodes int
+	provisionCmd := &cobra.Command{
+		Use:   "provision <name>",
+		Short: "Provision a new CAPI-backed Kubernetes cluster using the hardened RKE2 ClusterClass",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var resp map[string]any
+			err := apiCall(http.MethodPost, "/api/v1/clusters/provision", map[string]any{
+				"name":                args[0],
+				"environment":         provEnv,
+				"infra_provider":      provInfra,
+				"kubernetes_version":  provK8sVer,
+				"control_plane_nodes": provCPNodes,
+				"worker_nodes":        provWorkers,
+				"region":              provRegion,
+				"instance_type":       provInstanceType,
+				"cluster_class_name":  provClusterClass,
+				"capi_namespace":      provCAPINamespace,
+				"git_provider":        provGitProvider,
+				"git_topology":        provGitTopology,
+				"repo_url":            provRepoURL,
+				"base_branch":         provBaseBranch,
+				"manifest_root":       provManifestRoot,
+				"argo_mode":           provArgoMode,
+				"argo_server_url":     provArgoURL,
+				"argo_application":    provArgoApp,
+				"monitoring_url":      provMonURL,
+				"prometheus_url":      provPromURL,
+			}, &resp)
+			if err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(resp)
+			}
+			clsMap, _ := resp["cluster"].(map[string]any)
+			polMap, _ := resp["default_policy"].(map[string]any)
+			fmt.Printf("Provisioned CAPI RKE2 cluster %v (%v) [infra=%s, k8s=%s, workers=%d]\n", clsMap["name"], clsMap["id"], provInfra, provK8sVer, provWorkers)
+			fmt.Printf("Default Guardrail attached: %v (effect=%v)\n", polMap["name"], polMap["effect"])
+			fmt.Printf("Run 'opencube cluster capi-manifest %v' to inspect the CAPI ClusterClass & topology YAML.\n", clsMap["id"])
+			return nil
+		},
+	}
+	provisionCmd.Flags().StringVar(&provInfra, "infra", "docker", "CAPI infrastructure provider (aws, azure, gcp, vsphere, docker)")
+	provisionCmd.Flags().StringVar(&provK8sVer, "k8s-version", "v1.31.4+rke2r1", "Target Kubernetes / RKE2 version")
+	provisionCmd.Flags().IntVar(&provWorkers, "workers", 3, "Worker topology replica count")
+	provisionCmd.Flags().IntVar(&provCPNodes, "control-plane-nodes", 3, "Control-plane node count (odd: 1, 3, 5, 7)")
+	provisionCmd.Flags().StringVar(&provEnv, "env", "production", "Environment (production, staging, dev)")
+	provisionCmd.Flags().StringVar(&provRegion, "region", "", "Optional cloud region")
+	provisionCmd.Flags().StringVar(&provInstanceType, "instance-type", "", "Optional machine instance type")
+	provisionCmd.Flags().StringVar(&provClusterClass, "cluster-class", "", "Optional CAPI ClusterClass name (default: rke2-hardened-default)")
+	provisionCmd.Flags().StringVar(&provCAPINamespace, "capi-namespace", "", "Optional CAPI management namespace (default: opencube-clusters)")
+	provisionCmd.Flags().StringVar(&provGitProvider, "git-provider", "local", "Git provider (github, gitlab, local)")
+	provisionCmd.Flags().StringVar(&provGitTopology, "git-topology", "repo-per-cluster", "Git topology (repo-per-cluster, mono-repo, hub-of-hubs)")
+	provisionCmd.Flags().StringVar(&provRepoURL, "repo-url", "", "GitOps repository URL")
+	provisionCmd.Flags().StringVar(&provBaseBranch, "base-branch", "main", "Target GitOps base branch")
+	provisionCmd.Flags().StringVar(&provManifestRoot, "manifest-root", "workloads", "Manifest directory inside Git repo")
+	provisionCmd.Flags().StringVar(&provArgoMode, "argo-mode", "byo", "Argo CD mode (byo or hub-managed)")
+	provisionCmd.Flags().StringVar(&provArgoURL, "argo-url", "", "Existing Argo CD server URL")
+	provisionCmd.Flags().StringVar(&provArgoApp, "argo-app", "", "Argo CD Application name")
+	provisionCmd.Flags().StringVar(&provMonURL, "monitoring-url", "", "Grafana/Datadog workload dashboard URL")
+	provisionCmd.Flags().StringVar(&provPromURL, "prometheus-url", "", "Prometheus API URL")
+
+	clusterCmd.AddCommand(importCmd, provisionCmd, listCmd, getCmd, deleteCmd, manifestCmd, capiManifestCmd)
 	return clusterCmd
 }
 
@@ -402,7 +487,7 @@ func newPolicyCmd() *cobra.Command {
 	var file string
 	applyCmd := &cobra.Command{
 		Use:   "apply -f <policy.yaml>",
-		Short: "Apply a GuardrailPolicy YAML/JSON file (V1 allows deny and propose)",
+		Short: "Apply a GuardrailPolicy YAML/JSON file (deny, propose, or single-cluster auto-git)",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			raw, err := os.ReadFile(file)
 			if err != nil {
@@ -514,6 +599,10 @@ func newPolicyCmd() *cobra.Command {
 			fmt.Printf("Effect:      %s | Priority: %d\n", p.Effect, p.Priority)
 			fmt.Printf("Constraints: max_replica_delta=%d max_namespaces=%d required_reviewers=%d\n",
 				p.Constraints.MaxReplicaDelta, p.Constraints.MaxNamespaces, p.Constraints.RequiredReviewers)
+			if len(p.Constraints.AllowlistedRunbooks) > 0 {
+				fmt.Printf("Runbooks:    %s (min_confidence=%.2f, signed_required=%v)\n",
+					strings.Join(p.Constraints.AllowlistedRunbooks, ", "), p.Constraints.MinConfidence, p.Constraints.RequireSignedRunbook)
+			}
 			if p.Constraints.AllowedStartUTC != "" && p.Constraints.AllowedEndUTC != "" {
 				fmt.Printf("Window UTC:  %s - %s\n", p.Constraints.AllowedStartUTC, p.Constraints.AllowedEndUTC)
 			}
@@ -576,6 +665,123 @@ func newAgentCmd() *cobra.Command {
 	}
 	agCmd.AddCommand(statusCmd)
 	return agCmd
+}
+
+func newSidecarCmd() *cobra.Command {
+	scCmd := &cobra.Command{
+		Use:   "sidecar",
+		Short: "Manage opt-in least-privilege workload observer sidecars",
+	}
+
+	var enClusterID, enNS, enKind, enWorkload, enSA string
+	var enMetricsPort, enLogTailLines int
+	enableCmd := &cobra.Command{
+		Use:   "enable [workload-name]",
+		Short: "Enable opt-in observer sidecar for a workload (zero Git/LLM credentials)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			wl := enWorkload
+			if wl == "" && len(args) == 1 {
+				wl = args[0]
+			}
+			if strings.TrimSpace(wl) == "" {
+				return fmt.Errorf("workload name is required (pass --workload <name> or positional argument)")
+			}
+			var sb domain.SidecarBinding
+			if err := apiCall(http.MethodPost, "/api/v1/sidecars", map[string]any{
+				"cluster_id":      enClusterID,
+				"namespace":       enNS,
+				"workload_kind":   enKind,
+				"workload_name":   wl,
+				"metrics_port":    enMetricsPort,
+				"log_tail_lines":  enLogTailLines,
+				"service_account": enSA,
+			}, &sb); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(sb)
+			}
+			fmt.Printf("Enabled opt-in sidecar %s for %s %s/%s on cluster %s (metrics_port=%d, log_tail_lines=%d)\n",
+				sb.ID, sb.WorkloadKind, sb.Namespace, sb.WorkloadName, sb.ClusterID, sb.MetricsPort, sb.LogTailLines)
+			return nil
+		},
+	}
+	enableCmd.Flags().StringVar(&enClusterID, "cluster-id", "", "Target cluster ID or name")
+	enableCmd.Flags().StringVar(&enNS, "namespace", "default", "Workload namespace")
+	enableCmd.Flags().StringVar(&enKind, "kind", "Deployment", "Workload kind (Deployment, StatefulSet, DaemonSet)")
+	enableCmd.Flags().StringVar(&enWorkload, "workload", "", "Workload name")
+	enableCmd.Flags().IntVar(&enMetricsPort, "metrics-port", 9090, "Local container metrics port to observe")
+	enableCmd.Flags().IntVar(&enLogTailLines, "log-tail-lines", 200, "Max recent log lines buffered for anomaly context")
+	enableCmd.Flags().StringVar(&enSA, "service-account", "", "Optional namespace-scoped ServiceAccount name")
+	_ = enableCmd.MarkFlagRequired("cluster-id")
+
+	var listClusterID string
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List sidecar bindings",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			path := "/api/v1/sidecars"
+			if listClusterID != "" {
+				path += "?cluster_id=" + url.QueryEscape(listClusterID)
+			}
+			var list []domain.SidecarBinding
+			if err := apiCall(http.MethodGet, path, nil, &list); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(list)
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tCLUSTER\tWORKLOAD\tKIND\tENABLED\tMETRICS PORT\tLOG LINES")
+			for _, sb := range list {
+				fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%v\t%d\t%d\n",
+					sb.ID, sb.ClusterID, sb.Namespace, sb.WorkloadName, sb.WorkloadKind, sb.Enabled, sb.MetricsPort, sb.LogTailLines)
+			}
+			return tw.Flush()
+		},
+	}
+	listCmd.Flags().StringVar(&listClusterID, "cluster-id", "", "Filter by cluster ID")
+
+	disableCmd := &cobra.Command{
+		Use:   "disable <sidecar-id>",
+		Short: "Disable an opt-in workload sidecar binding",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res map[string]any
+			if err := apiCall(http.MethodDelete, "/api/v1/sidecars/"+url.PathEscape(args[0]), nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Printf("Disabled sidecar binding %v\n", res["disabled"])
+			return nil
+		},
+	}
+
+	manifestCmd := &cobra.Command{
+		Use:   "manifest <sidecar-id>",
+		Short: "Render the Kubernetes SidecarInject CRD YAML for a sidecar binding",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var res struct {
+				Sidecar  domain.SidecarBinding `json:"sidecar"`
+				Manifest string                `json:"manifest"`
+			}
+			if err := apiCall(http.MethodGet, "/api/v1/sidecars/"+url.PathEscape(args[0])+"/manifest", nil, &res); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Print(res.Manifest)
+			return nil
+		},
+	}
+
+	scCmd.AddCommand(enableCmd, listCmd, disableCmd, manifestCmd)
+	return scCmd
 }
 
 func newSignalCmd() *cobra.Command {
@@ -656,7 +862,32 @@ func newIncidentCmd() *cobra.Command {
 		},
 	}
 	listCmd.Flags().StringVar(&clusterID, "cluster-id", "", "Filter by cluster")
-	incCmd.AddCommand(listCmd)
+
+	investigateCmd := &cobra.Command{
+		Use:   "investigate <incident-id>",
+		Short: "Run BYO LLM or deterministic Root-Cause Analysis (RCA) on an incident",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var inc domain.Incident
+			if err := apiCall(http.MethodPost, "/api/v1/incidents/"+url.PathEscape(args[0])+"/investigate", map[string]any{}, &inc); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(inc)
+			}
+			fmt.Printf("Incident:           %s (%s/%s — %s)\n", inc.ID, inc.Namespace, inc.ResourceName, inc.SignalType)
+			if inc.RCA != nil {
+				fmt.Printf("Provider / Model:   %s / %s\n", inc.RCA.Provider, inc.RCA.Model)
+				fmt.Printf("Confidence:         %.2f\n", inc.RCA.Confidence)
+				fmt.Printf("Root Cause:         %s\n", inc.RCA.RootCause)
+				fmt.Printf("Recommended Action: %s\n", inc.RCA.RecommendedAction)
+				fmt.Printf("Summary:            %s\n", inc.RCA.Summary)
+			}
+			return nil
+		},
+	}
+
+	incCmd.AddCommand(listCmd, investigateCmd)
 	return incCmd
 }
 
@@ -696,11 +927,16 @@ func newProposalCmd() *cobra.Command {
 				if pr == "" {
 					pr = "-"
 				}
-				req := p.RequiredReviewers
-				if req < 1 {
-					req = 1
+				var approvals string
+				if p.Effect == domain.PolicyEffectAutoGit {
+					approvals = "auto-git"
+				} else {
+					req := p.RequiredReviewers
+					if req < 1 {
+						req = 1
+					}
+					approvals = fmt.Sprintf("%d/%d", len(p.Approvals), req)
 				}
-				approvals := fmt.Sprintf("%d/%d", len(p.Approvals), req)
 				fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n", p.ID, p.ClusterID, p.Namespace, p.ResourceName, p.Action, p.Effect, p.Status, approvals, pr)
 			}
 			return tw.Flush()
@@ -729,7 +965,19 @@ func newProposalCmd() *cobra.Command {
 			fmt.Printf("Title:      %s\n", p.Title)
 			fmt.Printf("Cluster:    %s | Workload: %s/%s (%s)\n", p.ClusterID, p.Namespace, p.ResourceName, p.ResourceKind)
 			fmt.Printf("Guardrail:  %s (%s) -> %s (%s)\n", p.PolicyName, p.PolicyID, p.Effect, p.DecisionReason)
-			if len(p.Approvals) > 0 {
+			if p.Confidence > 0 {
+				fmt.Printf("Confidence: %.2f\n", p.Confidence)
+			}
+			if p.RCASummary != "" {
+				fmt.Printf("RCA:        %s\n", p.RCASummary)
+			}
+			if p.Effect == domain.PolicyEffectAutoGit {
+				if p.ApprovedBy != "" {
+					fmt.Printf("Approvals:  autonomous (auto-git: %s)\n", p.ApprovedBy)
+				} else {
+					fmt.Printf("Approvals:  autonomous (auto-git)\n")
+				}
+			} else if len(p.Approvals) > 0 {
 				fmt.Printf("Approvals:  %d/%d (%s)\n", len(p.Approvals), req, strings.Join(p.Approvals, ", "))
 			} else {
 				fmt.Printf("Approvals:  0/%d\n", req)

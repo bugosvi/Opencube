@@ -17,11 +17,14 @@ import (
 
 	"github.com/bugosvi/Opencube/internal/argocd"
 	"github.com/bugosvi/Opencube/internal/auth"
+	"github.com/bugosvi/Opencube/internal/capi"
 	"github.com/bugosvi/Opencube/internal/domain"
 	"github.com/bugosvi/Opencube/internal/gitbridge"
 	"github.com/bugosvi/Opencube/internal/guardrails"
 	"github.com/bugosvi/Opencube/internal/hub"
+	"github.com/bugosvi/Opencube/internal/llm"
 	"github.com/bugosvi/Opencube/internal/rules"
+	"github.com/bugosvi/Opencube/internal/sidecar"
 	"github.com/bugosvi/Opencube/internal/store"
 	uiassets "github.com/bugosvi/Opencube/ui"
 )
@@ -40,6 +43,9 @@ func main() {
 	gitlabToken := flag.String("gitlab-token", os.Getenv("OPENCUBE_GITLAB_TOKEN"), "GitLab token for Git Bridge")
 	argoToken := flag.String("argo-token", os.Getenv("OPENCUBE_ARGO_TOKEN"), "Argo CD API bearer token (BYO Argo)")
 	argoAllowedServers := flag.String("argo-allowed-servers", os.Getenv("OPENCUBE_ARGO_ALLOWED_SERVERS"), "Comma-separated allowlist of Argo CD server URLs permitted to receive the Hub Argo bearer token")
+	llmEndpoint := flag.String("llm-endpoint", os.Getenv("OPENCUBE_LLM_ENDPOINT"), "Optional BYO OpenAI-compatible Chat Completions endpoint (HTTPS or loopback)")
+	llmAPIKey := flag.String("llm-api-key", os.Getenv("OPENCUBE_LLM_API_KEY"), "Optional Hub-scoped BYO LLM API key (never sent to agents or sidecars)")
+	llmModel := flag.String("llm-model", envOr("OPENCUBE_LLM_MODEL", llm.DefaultModel), "BYO LLM model identifier")
 	reposDir := flag.String("repos-dir", envOr("OPENCUBE_REPOS_DIR", "./opencube-gitops-repos"), "Directory for local GitOps repositories")
 	uiDir := flag.String("ui-dir", os.Getenv("OPENCUBE_UI_DIR"), "Optional override directory for static UI assets")
 	flag.Parse()
@@ -85,6 +91,15 @@ func main() {
 		log.Fatalf("init auth: %v", err)
 	}
 
+	investigator, err := llm.NewInvestigator(llm.Config{
+		Endpoint: *llmEndpoint,
+		APIKey:   *llmAPIKey,
+		Model:    *llmModel,
+	})
+	if err != nil {
+		log.Fatalf("init llm investigator: %v", err)
+	}
+
 	var staticFS fs.FS
 	if *uiDir != "" {
 		staticFS = os.DirFS(*uiDir)
@@ -100,6 +115,9 @@ func main() {
 		Auth:               authn,
 		Guardrails:         guardrails.NewEngine(),
 		Rules:              rules.NewEngine(),
+		Investigator:       investigator,
+		SidecarInjector:    sidecar.NewInjector(sidecar.Config{}),
+		CAPIProvisioner:    capi.NewProvisioner(),
 		GitBridge: gitbridge.NewBridge(gitbridge.Config{
 			GitHubToken:   *githubToken,
 			GitLabToken:   *gitlabToken,

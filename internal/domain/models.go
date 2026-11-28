@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"path"
 	"regexp"
@@ -209,6 +210,17 @@ const (
 	ProposalStatusFailed   ProposalStatus = "failed"
 )
 
+type CAPIClusterSpec struct {
+	InfraProvider     string `json:"infra_provider" yaml:"infra_provider"` // aws, azure, gcp, vsphere, docker
+	KubernetesVersion string `json:"kubernetes_version" yaml:"kubernetes_version"`
+	ControlPlaneNodes int    `json:"control_plane_nodes" yaml:"control_plane_nodes"`
+	WorkerNodes       int    `json:"worker_nodes" yaml:"worker_nodes"`
+	Region            string `json:"region,omitempty" yaml:"region,omitempty"`
+	InstanceType      string `json:"instance_type,omitempty" yaml:"instance_type,omitempty"`
+	ClusterClassName  string `json:"cluster_class_name" yaml:"cluster_class_name"`
+	Namespace         string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+}
+
 type Cluster struct {
 	ID                string            `json:"id" yaml:"id"`
 	Name              string            `json:"name" yaml:"name"`
@@ -216,10 +228,11 @@ type Cluster struct {
 	Environment       string            `json:"environment" yaml:"environment"`   // production, staging, dev
 	APIServerURL      string            `json:"api_server_url,omitempty" yaml:"api_server_url,omitempty"`
 	Labels            map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
-	OnboardingPath    string            `json:"onboarding_path" yaml:"onboarding_path"` // import (V1 first-class)
+	OnboardingPath    string            `json:"onboarding_path" yaml:"onboarding_path"` // import or capi
 	MonitoringURL     string            `json:"monitoring_url,omitempty" yaml:"monitoring_url,omitempty"`
 	PrometheusURL     string            `json:"prometheus_url,omitempty" yaml:"prometheus_url,omitempty"`
-	Status            string            `json:"status" yaml:"status"` // pending-agent, healthy, degraded
+	Status            string            `json:"status" yaml:"status"` // pending-agent, provisioning, healthy, degraded
+	CAPISpec          *CAPIClusterSpec  `json:"capi_spec,omitempty" yaml:"capi_spec,omitempty"`
 	CreatedAt         time.Time         `json:"created_at" yaml:"created_at"`
 	UpdatedAt         time.Time         `json:"updated_at" yaml:"updated_at"`
 	AgentStatus       *AgentStatus      `json:"agent_status,omitempty" yaml:"agent_status,omitempty"`
@@ -240,8 +253,8 @@ func (c *Cluster) Validate() error {
 	if strings.TrimSpace(c.OnboardingPath) == "" {
 		c.OnboardingPath = "import"
 	}
-	if c.OnboardingPath != "import" {
-		return fmt.Errorf("unsupported V1 onboarding_path %q: V1 supports existing cluster import only", c.OnboardingPath)
+	if c.OnboardingPath != "import" && c.OnboardingPath != "capi" {
+		return fmt.Errorf("unsupported onboarding_path %q: must be 'import' or 'capi'", c.OnboardingPath)
 	}
 	if err := ValidateHTTPURL(c.APIServerURL); err != nil {
 		return fmt.Errorf("api_server_url: %w", err)
@@ -361,6 +374,9 @@ type PolicyConstraints struct {
 	RequiredReviewers     int      `json:"required_reviewers,omitempty" yaml:"required_reviewers,omitempty"`
 	AllowedStartUTC       string   `json:"allowed_start_utc,omitempty" yaml:"allowed_start_utc,omitempty"` // HH:MM
 	AllowedEndUTC         string   `json:"allowed_end_utc,omitempty" yaml:"allowed_end_utc,omitempty"`     // HH:MM
+	AllowlistedRunbooks   []string `json:"allowlisted_runbooks,omitempty" yaml:"allowlisted_runbooks,omitempty"`
+	MinConfidence         float64  `json:"min_confidence,omitempty" yaml:"min_confidence,omitempty"`
+	RequireSignedRunbook  bool     `json:"require_signed_runbook,omitempty" yaml:"require_signed_runbook,omitempty"`
 }
 
 type GuardrailPolicy struct {
@@ -433,6 +449,89 @@ func (p *GuardrailPolicy) ValidateV1() error {
 	return nil
 }
 
+// ValidateV2 validates GuardrailPolicy for OpenCube V2:
+// permits deny, propose, and single-cluster/namespace auto-git with explicit allowlisted_runbooks.
+// Cross-cluster auto-git (global or label-selector scope) is deferred to V3 per Architecture Spec §14.2.
+func (p *GuardrailPolicy) ValidateV2() error {
+	if strings.TrimSpace(p.Name) == "" {
+		return errors.New("policy name is required")
+	}
+	if p.Priority < 0 {
+		return errors.New("policy priority must be >= 0")
+	}
+	if p.Scope == "" {
+		p.Scope = PolicyScopeCluster
+	}
+	switch p.Scope {
+	case PolicyScopeGlobal, PolicyScopeCluster, PolicyScopeNamespace, PolicyScopeLabelSelector:
+	default:
+		return fmt.Errorf("invalid policy scope %q", p.Scope)
+	}
+	if p.Scope == PolicyScopeCluster && strings.TrimSpace(p.ClusterID) == "" {
+		return errors.New("cluster-scoped policy requires cluster_id")
+	}
+	if p.Scope == PolicyScopeNamespace && strings.TrimSpace(p.Namespace) == "" {
+		return errors.New("namespace-scoped policy requires namespace")
+	}
+	if p.Scope == PolicyScopeLabelSelector && len(p.Match.Labels) == 0 {
+		return errors.New("label-selector policy requires non-empty match.labels")
+	}
+
+	switch p.Effect {
+	case PolicyEffectDeny, PolicyEffectPropose:
+	case PolicyEffectAutoGit:
+		if p.Scope == PolicyScopeGlobal || p.Scope == PolicyScopeLabelSelector {
+			return fmt.Errorf("effect %q is forbidden on %q scope in OpenCube V2: cross-cluster auto-git is deferred to V3 (use 'cluster' or 'namespace' scope)", p.Effect, p.Scope)
+		}
+		if strings.TrimSpace(p.ClusterID) == "" {
+			return fmt.Errorf("effect %q requires cluster_id on %q scope in OpenCube V2: cross-cluster auto-git is deferred to V3", p.Effect, p.Scope)
+		}
+		var cleaned []string
+		for _, rb := range p.Constraints.AllowlistedRunbooks {
+			rb = strings.TrimSpace(rb)
+			if rb == "*" {
+				return errors.New("constraints.allowlisted_runbooks must list explicit runbook actions or rule IDs; wildcard '*' is forbidden")
+			}
+			if rb != "" {
+				cleaned = append(cleaned, rb)
+			}
+		}
+		if len(cleaned) == 0 {
+			return errors.New("effect \"auto-git\" requires non-empty constraints.allowlisted_runbooks")
+		}
+		p.Constraints.AllowlistedRunbooks = cleaned
+	case PolicyEffectRuntimeAllowlist:
+		return fmt.Errorf("effect %q is disabled in OpenCube V2: only 'deny', 'propose', and 'auto-git' are permitted", p.Effect)
+	default:
+		return fmt.Errorf("invalid policy effect %q", p.Effect)
+	}
+
+	if p.Constraints.MaxReplicaDelta < 0 {
+		return errors.New("constraints.max_replica_delta must be >= 0")
+	}
+	if p.Constraints.MaxNamespaces < 0 {
+		return errors.New("constraints.max_namespaces must be >= 0")
+	}
+	if p.Constraints.RequiredReviewers < 0 {
+		return errors.New("constraints.required_reviewers must be >= 0")
+	}
+	if math.IsNaN(p.Constraints.MinConfidence) || math.IsInf(p.Constraints.MinConfidence, 0) || p.Constraints.MinConfidence < 0 || p.Constraints.MinConfidence > 1.0 {
+		return errors.New("constraints.min_confidence must be between 0.0 and 1.0")
+	}
+	if (p.Constraints.AllowedStartUTC != "") != (p.Constraints.AllowedEndUTC != "") {
+		return errors.New("constraints.allowed_start_utc and constraints.allowed_end_utc must both be specified together")
+	}
+	if p.Constraints.AllowedStartUTC != "" {
+		if err := ValidateHHMM(p.Constraints.AllowedStartUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_start_utc: %w", err)
+		}
+		if err := ValidateHHMM(p.Constraints.AllowedEndUTC); err != nil {
+			return fmt.Errorf("constraints.allowed_end_utc: %w", err)
+		}
+	}
+	return nil
+}
+
 type AgentStatus struct {
 	AgentID         string    `json:"agent_id" yaml:"agent_id"`
 	ClusterID       string    `json:"cluster_id" yaml:"cluster_id"`
@@ -463,21 +562,32 @@ type Signal struct {
 	ObservedAt    time.Time         `json:"observed_at" yaml:"observed_at"`
 }
 
+type RCAReport struct {
+	RootCause         string    `json:"root_cause" yaml:"root_cause"`
+	Confidence        float64   `json:"confidence" yaml:"confidence"`
+	RecommendedAction string    `json:"recommended_action" yaml:"recommended_action"`
+	Summary           string    `json:"summary" yaml:"summary"`
+	Provider          string    `json:"provider" yaml:"provider"`
+	Model             string    `json:"model" yaml:"model"`
+	AnalyzedAt        time.Time `json:"analyzed_at" yaml:"analyzed_at"`
+}
+
 type Incident struct {
-	ID            string    `json:"id" yaml:"id"`
-	ClusterID     string    `json:"cluster_id" yaml:"cluster_id"`
-	Namespace     string    `json:"namespace" yaml:"namespace"`
-	ResourceKind  string    `json:"resource_kind" yaml:"resource_kind"`
-	ResourceName  string    `json:"resource_name" yaml:"resource_name"`
-	SignalType    string    `json:"signal_type" yaml:"signal_type"`
-	Severity      Severity  `json:"severity" yaml:"severity"`
-	Status        string    `json:"status" yaml:"status"` // open, proposed, resolved
-	Summary       string    `json:"summary" yaml:"summary"`
-	SignalCount   int       `json:"signal_count" yaml:"signal_count"`
-	MonitoringURL string    `json:"monitoring_url,omitempty" yaml:"monitoring_url,omitempty"`
-	ProposalID    string    `json:"proposal_id,omitempty" yaml:"proposal_id,omitempty"`
-	CreatedAt     time.Time `json:"created_at" yaml:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at" yaml:"updated_at"`
+	ID            string     `json:"id" yaml:"id"`
+	ClusterID     string     `json:"cluster_id" yaml:"cluster_id"`
+	Namespace     string     `json:"namespace" yaml:"namespace"`
+	ResourceKind  string     `json:"resource_kind" yaml:"resource_kind"`
+	ResourceName  string     `json:"resource_name" yaml:"resource_name"`
+	SignalType    string     `json:"signal_type" yaml:"signal_type"`
+	Severity      Severity   `json:"severity" yaml:"severity"`
+	Status        string     `json:"status" yaml:"status"` // open, proposed, resolved
+	Summary       string     `json:"summary" yaml:"summary"`
+	SignalCount   int        `json:"signal_count" yaml:"signal_count"`
+	MonitoringURL string     `json:"monitoring_url,omitempty" yaml:"monitoring_url,omitempty"`
+	ProposalID    string     `json:"proposal_id,omitempty" yaml:"proposal_id,omitempty"`
+	RCA           *RCAReport `json:"rca,omitempty" yaml:"rca,omitempty"`
+	CreatedAt     time.Time  `json:"created_at" yaml:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at" yaml:"updated_at"`
 }
 
 type Proposal struct {
@@ -494,6 +604,8 @@ type Proposal struct {
 	ResourceName      string         `json:"resource_name" yaml:"resource_name"`
 	Severity          Severity       `json:"severity" yaml:"severity"`
 	ReplicaDelta      int            `json:"replica_delta,omitempty" yaml:"replica_delta,omitempty"`
+	Confidence        float64        `json:"confidence,omitempty" yaml:"confidence,omitempty"`
+	RCASummary        string         `json:"rca_summary,omitempty" yaml:"rca_summary,omitempty"`
 	FilePath          string         `json:"file_path" yaml:"file_path"`
 	ProposedManifest  string         `json:"proposed_manifest" yaml:"proposed_manifest"`
 	UnifiedDiff       string         `json:"unified_diff" yaml:"unified_diff"`
@@ -515,6 +627,69 @@ type Proposal struct {
 	ActorID           string         `json:"actor_id" yaml:"actor_id"`
 	CreatedAt         time.Time      `json:"created_at" yaml:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at" yaml:"updated_at"`
+}
+
+type SidecarBinding struct {
+	ID             string    `json:"id" yaml:"id"`
+	ClusterID      string    `json:"cluster_id" yaml:"cluster_id"`
+	Namespace      string    `json:"namespace" yaml:"namespace"`
+	WorkloadKind   string    `json:"workload_kind" yaml:"workload_kind"` // Deployment, StatefulSet, DaemonSet
+	WorkloadName   string    `json:"workload_name" yaml:"workload_name"`
+	Enabled        bool      `json:"enabled" yaml:"enabled"`
+	MetricsPort    int       `json:"metrics_port" yaml:"metrics_port"`
+	LogTailLines   int       `json:"log_tail_lines" yaml:"log_tail_lines"`
+	ServiceAccount string    `json:"service_account,omitempty" yaml:"service_account,omitempty"`
+	ManifestYAML   string    `json:"manifest_yaml,omitempty" yaml:"-"`
+	CreatedAt      time.Time `json:"created_at" yaml:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at" yaml:"updated_at"`
+}
+
+func (s *SidecarBinding) Validate() error {
+	if strings.TrimSpace(s.ClusterID) == "" {
+		return errors.New("sidecar binding cluster_id is required")
+	}
+	if strings.TrimSpace(s.Namespace) == "" {
+		s.Namespace = "default"
+	}
+	if err := ValidateDNS1123Label(s.Namespace); err != nil {
+		return fmt.Errorf("namespace: %w", err)
+	}
+	if strings.TrimSpace(s.WorkloadKind) == "" {
+		s.WorkloadKind = "Deployment"
+	}
+	switch s.WorkloadKind {
+	case "Deployment", "StatefulSet", "DaemonSet", "Pod":
+	default:
+		return fmt.Errorf("unsupported workload_kind %q: must be Deployment, StatefulSet, DaemonSet, or Pod", s.WorkloadKind)
+	}
+	if strings.TrimSpace(s.WorkloadName) == "" {
+		return errors.New("sidecar binding workload_name is required")
+	}
+	if err := ValidateDNS1123Subdomain(s.WorkloadName); err != nil {
+		return fmt.Errorf("workload_name: %w", err)
+	}
+	if s.MetricsPort == 0 {
+		s.MetricsPort = 9090
+	}
+	if s.MetricsPort < 1 || s.MetricsPort > 65535 {
+		return fmt.Errorf("metrics_port %d must be between 1 and 65535", s.MetricsPort)
+	}
+	if s.LogTailLines == 0 {
+		s.LogTailLines = 200
+	}
+	if s.LogTailLines < 1 || s.LogTailLines > 10000 {
+		return fmt.Errorf("log_tail_lines %d must be between 1 and 10000", s.LogTailLines)
+	}
+	if sa := strings.TrimSpace(s.ServiceAccount); sa != "" {
+		if err := ValidateDNS1123Subdomain(sa); err != nil {
+			return fmt.Errorf("service_account: %w", err)
+		}
+		if sa == "opencube-agent" || sa == "opencube-hub" {
+			return fmt.Errorf("service_account %q is a privileged OpenCube control-plane identity and cannot be bound to workload sidecars", sa)
+		}
+		s.ServiceAccount = sa
+	}
+	return nil
 }
 
 type AuditEvent struct {
@@ -545,5 +720,6 @@ type HubOverview struct {
 	DeniedProposals   int     `json:"denied_proposals"`
 	SyncedProposals   int     `json:"synced_proposals"`
 	ActivePolicies    int     `json:"active_policies"`
+	EnabledSidecars   int     `json:"enabled_sidecars"`
 	TotalAuditEvents  int     `json:"total_audit_events"`
 }

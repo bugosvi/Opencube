@@ -20,6 +20,10 @@ stringData:
   OPENCUBE_SIGNING_SECRET: "CHANGE_ME_TO_A_32_BYTE_RANDOM_SECRET"
   OPENCUBE_OIDC_ISSUER_URL: "https://idp.example.com"
   OPENCUBE_OIDC_CLIENT_ID: "opencube-hub"
+  # Optional Hub-scoped BYO LLM credentials (never sent to cluster agents or sidecars):
+  # OPENCUBE_LLM_ENDPOINT: "https://api.openai.com/v1/chat/completions"
+  # OPENCUBE_LLM_API_KEY: "CHANGE_ME_OPTIONAL_LLM_API_KEY"
+  # OPENCUBE_LLM_MODEL: "gpt-4o-mini"
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -56,7 +60,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hub
-          image: ghcr.io/bugosvi/opencube-hub:v0.1.0
+          image: ghcr.io/bugosvi/opencube-hub:v0.2.0
           args:
             - "--listen=:8080"
             - "--hub-mode=multi"
@@ -79,6 +83,25 @@ spec:
                 secretKeyRef:
                   name: opencube-hub-secrets
                   key: OPENCUBE_OIDC_CLIENT_ID
+            # Optional Hub-scoped BYO LLM configuration (uncomment if configured in opencube-hub-secrets):
+            # - name: OPENCUBE_LLM_ENDPOINT
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: opencube-hub-secrets
+            #       key: OPENCUBE_LLM_ENDPOINT
+            #       optional: true
+            # - name: OPENCUBE_LLM_API_KEY
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: opencube-hub-secrets
+            #       key: OPENCUBE_LLM_API_KEY
+            #       optional: true
+            # - name: OPENCUBE_LLM_MODEL
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: opencube-hub-secrets
+            #       key: OPENCUBE_LLM_MODEL
+            #       optional: true
           ports:
             - containerPort: 8080
               name: http
