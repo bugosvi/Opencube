@@ -1,0 +1,116 @@
+hub:
+  replicas: 1
+  mode: multi # single | multi
+  image:
+    repository: ghcr.io/bugosvi/opencube-hub
+    tag: v0.4.0
+    pullPolicy: IfNotPresent
+
+  publicUrl: "http://opencube-hub.opencube-system.svc.cluster.local:8080"
+  soakDuration: "15m"
+  enableDevOidc: false
+  existingSecret: ""
+  signingSecret: ""
+  runbookSigningSecret: ""
+
+  db:
+    driver: sqlite # sqlite | postgres (postgres required when replicas > 1 or autoscaling.enabled)
+    sqlitePath: /data/opencube-hub.db
+  databaseUrl: ""
+
+  oidc:
+    issuerUrl: ""
+    clientId: ""
+    clientSecret: ""
+    providersJson: ""
+
+  spiffe:
+    trustDomain: ""
+    jwksUrl: ""
+
+  llm:
+    endpoint: ""
+    apiKey: ""
+    model: "gpt-4o-mini"
+
+  chatops:
+    webhookUrl: ""
+    provider: ""
+    signingSecret: ""
+
+  git:
+    githubToken: ""
+    gitlabToken: ""
+
+  argo:
+    token: ""
+    allowedServers: ""
+
+  rancher:
+    url: ""
+    token: ""
+
+  metrics:
+    enabled: true
+    bearerToken: ""
+
+  service:
+    type: ClusterIP
+    port: 8080
+
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClassName: ""
+
+  ingress:
+    enabled: false
+    className: nginx
+    annotations: {}
+    hosts:
+      - host: opencube.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+
+  networkPolicy:
+    enabled: false
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+agent:
+  enabled: false
+  image:
+    repository: ghcr.io/bugosvi/opencube-agent
+    tag: v0.4.0
+    pullPolicy: IfNotPresent
+  clusterId: ""
+  hubUrl: "http://opencube-hub.opencube-system.svc.cluster.local:8080"
+  existingSecret: ""
+  token: ""
+  enableTunnel: true
+  pollInterval: "15s"
+  spiffe:
+    enabled: false
+    csiDriver: "csi.spiffe.io"
+    socketPath: "/run/spire/sockets/agent.sock"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

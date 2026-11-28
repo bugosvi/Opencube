@@ -1,0 +1,24 @@
+{{- if .Values.hub.autoscaling.enabled }}
+{{- include "opencube.validateStorageHA" . -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "opencube.fullname" . }}-hub
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.hubSelectorLabels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "opencube.fullname" . }}-hub
+  minReplicas: {{ .Values.hub.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.hub.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.hub.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

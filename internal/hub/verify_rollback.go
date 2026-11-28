@@ -12,6 +12,7 @@ import (
 
 	"github.com/bugosvi/Opencube/internal/auth"
 	"github.com/bugosvi/Opencube/internal/domain"
+	"github.com/bugosvi/Opencube/internal/notify"
 	"github.com/bugosvi/Opencube/internal/store"
 )
 
@@ -164,7 +165,24 @@ func (s *Server) executeProposalRollback(ctx context.Context, cls *domain.Cluste
 		"rollback_reason":     prop.RollbackReason,
 		"auto_rolled_back":    autoTriggered,
 	})
+	s.notifyChatOps(notify.Event{
+		EventType:   eventType,
+		Severity:    string(prop.Severity),
+		Title:       fmt.Sprintf("Rollback Executed: %s (%s/%s)", prop.Title, prop.Namespace, prop.ResourceName),
+		Summary:     reason,
+		TenantID:    prop.TenantID,
+		ClusterID:   cls.ID,
+		ClusterName: cls.Name,
+		Namespace:   prop.Namespace,
+		Resource:    fmt.Sprintf("%s/%s", prop.ResourceKind, prop.ResourceName),
+		ProposalID:  prop.ID,
+		Action:      prop.Action,
+		Effect:      string(prop.Effect),
+		LinkURL:     firstNonEmpty(prURL, s.cfg.PublicHubURL),
+		LinkLabel:   "Inspect Rollback",
+	})
 
+	s.metrics.RecordProposalOutcome("rolled_back")
 	return prop, nil
 }
 
@@ -229,6 +247,7 @@ func (s *Server) handleVerifyProposal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.metrics.RecordProposalOutcome("verified")
 	s.appendAudit(r.Context(), &domain.AuditEvent{
 		TenantID:   verified.TenantID,
 		ActorID:    princ.ActorID,

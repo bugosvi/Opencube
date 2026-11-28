@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1.7
+
+# Stage 1: Build static Go cluster agent binary
+FROM golang:1.22-alpine AS go-build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/opencube-agent ./cmd/opencube-agent
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/opencube-agent ./cmd/opencube-agent
+
+# Stage 2: Distroless non-root runtime (65532:65532, zero shell)
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=go-build /out/opencube-agent /opencube-agent
+USER 65532:65532
+ENTRYPOINT ["/opencube-agent"]

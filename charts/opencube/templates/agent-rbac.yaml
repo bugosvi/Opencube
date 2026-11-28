@@ -1,0 +1,50 @@
+{{- if .Values.agent.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "opencube.fullname" . }}-agent-least-privilege
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.agentSelectorLabels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "pods", "events", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io", "cluster.x-k8s.io"]
+    resources: ["applications", "appprojects", "clusters", "machines"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["opencube.io"]
+    resources: ["guardrailpolicies", "sidecarinjects", "runbooks"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["opencube.io"]
+    resources: ["proposals"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "opencube.fullname" . }}-agent-least-privilege
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.agentSelectorLabels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "opencube.fullname" . }}-agent-least-privilege
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "opencube.fullname" . }}-agent
+    namespace: {{ .Release.Namespace }}
+{{- end }}

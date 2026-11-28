@@ -24,16 +24,20 @@ import (
 	"github.com/bugosvi/Opencube/internal/guardrails"
 	"github.com/bugosvi/Opencube/internal/hub"
 	"github.com/bugosvi/Opencube/internal/llm"
+	"github.com/bugosvi/Opencube/internal/notify"
 	"github.com/bugosvi/Opencube/internal/rancher"
 	"github.com/bugosvi/Opencube/internal/rules"
 	"github.com/bugosvi/Opencube/internal/sidecar"
 	"github.com/bugosvi/Opencube/internal/store"
+	"github.com/bugosvi/Opencube/internal/telemetry"
 	uiassets "github.com/bugosvi/Opencube/ui"
 )
 
 func main() {
 	listen := flag.String("listen", envOr("OPENCUBE_LISTEN", ":8080"), "HTTP listen address")
-	dbPath := flag.String("db", envOr("OPENCUBE_DB", "./opencube-hub.db"), "SQLite database path")
+	dbDriver := flag.String("db-driver", envOr("OPENCUBE_DB_DRIVER", "sqlite"), "Database driver: sqlite or postgres")
+	dbPath := flag.String("db", envOr("OPENCUBE_DB", "./opencube-hub.db"), "SQLite database path (used when --db-driver=sqlite)")
+	databaseURL := flag.String("database-url", os.Getenv("OPENCUBE_DATABASE_URL"), "PostgreSQL connection URL (required when --db-driver=postgres)")
 	hubMode := flag.String("hub-mode", envOr("OPENCUBE_HUB_MODE", "multi"), "Hub mode: single or multi")
 	publicURL := flag.String("public-hub-url", envOr("OPENCUBE_PUBLIC_URL", "http://127.0.0.1:8080"), "Externally reachable Hub URL for cluster agents")
 	agentImage := flag.String("agent-image", os.Getenv("OPENCUBE_AGENT_IMAGE"), "Container image for rendered opencube-agent manifests (defaults to ghcr.io/bugosvi/opencube-agent:<version>)")
@@ -41,6 +45,7 @@ func main() {
 	enableDevOIDC := flag.Bool("enable-dev-oidc", envOr("OPENCUBE_ENABLE_DEV_OIDC", "false") == "true", "Enable local OIDC-compatible login issuer for local dev only")
 	oidcIssuer := flag.String("oidc-issuer-url", os.Getenv("OPENCUBE_OIDC_ISSUER_URL"), "Corporate OIDC IdP issuer URL")
 	oidcClientID := flag.String("oidc-client-id", os.Getenv("OPENCUBE_OIDC_CLIENT_ID"), "Corporate OIDC client ID")
+	oidcClientSecret := flag.String("oidc-client-secret", os.Getenv("OPENCUBE_OIDC_CLIENT_SECRET"), "Optional corporate OIDC confidential client secret for PKCE code exchange")
 	oidcProvidersJSON := flag.String("oidc-providers", os.Getenv("OPENCUBE_OIDC_PROVIDERS"), "Optional JSON array of OIDCProviderConfig objects for multi-IdP OIDC")
 	spiffeTrustDomain := flag.String("spiffe-trust-domain", os.Getenv("OPENCUBE_SPIFFE_TRUST_DOMAIN"), "Optional SPIFFE trust domain for cluster agent JWT-SVID attestation (e.g. opencube.enterprise)")
 	spiffeJWKSURL := flag.String("spiffe-jwks-url", os.Getenv("OPENCUBE_SPIFFE_JWKS_URL"), "Optional SPIFFE bundle / JWKS HTTPS URL for verifying agent JWT-SVIDs")
@@ -54,15 +59,19 @@ func main() {
 	llmEndpoint := flag.String("llm-endpoint", os.Getenv("OPENCUBE_LLM_ENDPOINT"), "Optional BYO OpenAI-compatible Chat Completions endpoint (HTTPS or loopback)")
 	llmAPIKey := flag.String("llm-api-key", os.Getenv("OPENCUBE_LLM_API_KEY"), "Optional Hub-scoped BYO LLM API key (never sent to agents or sidecars)")
 	llmModel := flag.String("llm-model", envOr("OPENCUBE_LLM_MODEL", llm.DefaultModel), "BYO LLM model identifier")
+	chatopsWebhookURL := flag.String("chatops-webhook-url", os.Getenv("OPENCUBE_CHATOPS_WEBHOOK_URL"), "Optional HTTPS Slack, Teams, or Generic ChatOps webhook URL")
+	chatopsProvider := flag.String("chatops-provider", envOr("OPENCUBE_CHATOPS_PROVIDER", ""), "Optional ChatOps provider: slack, teams, or generic (auto-detected if empty)")
+	chatopsSigningSecret := flag.String("chatops-signing-secret", os.Getenv("OPENCUBE_CHATOPS_SIGNING_SECRET"), "Optional HMAC-SHA256 signing secret for generic ChatOps webhooks")
+	metricsBearerToken := flag.String("metrics-bearer-token", os.Getenv("OPENCUBE_METRICS_TOKEN"), "Optional bearer token protecting Prometheus /metrics endpoint")
 	reposDir := flag.String("repos-dir", envOr("OPENCUBE_REPOS_DIR", "./opencube-gitops-repos"), "Directory for local GitOps repositories")
-	soakDurationStr := flag.String("soak-duration", envOr("OPENCUBE_SOAK_DURATION", "10m"), "Post-merge soak verification window for auto-git proposals (e.g. 10m)")
+	soakDurationStr := flag.String("soak-duration", envOr("OPENCUBE_SOAK_DURATION", "15m"), "Post-merge soak verification window for auto-git proposals (e.g. 15m)")
 	runbookSigningSecret := flag.String("runbook-signing-secret", os.Getenv("OPENCUBE_RUNBOOK_SIGNING_SECRET"), "HMAC-SHA256 signing secret for custom Runbooks (defaults to --signing-secret)")
 	uiDir := flag.String("ui-dir", os.Getenv("OPENCUBE_UI_DIR"), "Optional override directory for static UI assets")
 	flag.Parse()
 
 	soakDur, err := time.ParseDuration(strings.TrimSpace(*soakDurationStr))
 	if err != nil || soakDur <= 0 {
-		log.Fatalf("invalid --soak-duration %q: must be a positive duration (e.g. 10m)", *soakDurationStr)
+		log.Fatalf("invalid --soak-duration %q: must be a positive duration (e.g. 15m)", *soakDurationStr)
 	}
 
 	var mode domain.HubMode
@@ -94,12 +103,34 @@ func main() {
 		log.Printf("WARNING: OPENCUBE_SIGNING_SECRET not set (<16 bytes); using ephemeral random signing key (tokens will invalidate on restart)")
 	}
 
-	if err := os.MkdirAll(filepath.Dir(*dbPath), 0o755); err != nil {
-		log.Fatalf("prepare db directory: %v", err)
-	}
-	st, err := store.NewSQLiteStore(*dbPath)
-	if err != nil {
-		log.Fatalf("open store: %v", err)
+	driver := strings.ToLower(strings.TrimSpace(*dbDriver))
+	var st store.Store
+	switch driver {
+	case "", "sqlite":
+		driver = "sqlite"
+		if err := os.MkdirAll(filepath.Dir(*dbPath), 0o755); err != nil {
+			log.Fatalf("prepare db directory: %v", err)
+		}
+		sq, err := store.NewSQLiteStore(*dbPath)
+		if err != nil {
+			log.Fatalf("open sqlite store: %v", err)
+		}
+		st = sq
+	case "postgres", "postgresql":
+		driver = "postgres"
+		if strings.TrimSpace(*databaseURL) == "" {
+			log.Fatalf("--database-url (or OPENCUBE_DATABASE_URL) is required when --db-driver=postgres")
+		}
+		initCtx, initCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		pg, err := store.NewPostgresStore(initCtx, *databaseURL)
+		initCancel()
+		if err != nil {
+			log.Fatalf("open postgres store (%s): %v", store.RedactDatabaseURL(*databaseURL), err)
+		}
+		log.Printf("OpenCube Hub connected to PostgreSQL (%s)", store.RedactDatabaseURL(*databaseURL))
+		st = pg
+	default:
+		log.Fatalf("invalid --db-driver %q: must be 'sqlite' or 'postgres'", *dbDriver)
 	}
 	defer st.Close()
 
@@ -108,6 +139,7 @@ func main() {
 		EnableDevOIDC:     *enableDevOIDC,
 		OIDCIssuerURL:     strings.TrimSpace(*oidcIssuer),
 		OIDCClientID:      strings.TrimSpace(*oidcClientID),
+		OIDCClientSecret:  strings.TrimSpace(*oidcClientSecret),
 		OIDCProviders:     extraIDPs,
 		SPIFFETrustDomain: strings.TrimSpace(*spiffeTrustDomain),
 		SPIFFEJWKSURL:     strings.TrimSpace(*spiffeJWKSURL),
@@ -133,6 +165,18 @@ func main() {
 		log.Fatalf("init rancher adapter: %v", err)
 	}
 
+	metricsReg := telemetry.NewRegistry()
+	notifier, err := notify.NewDispatcher(notify.Config{
+		WebhookURL:    strings.TrimSpace(*chatopsWebhookURL),
+		Provider:      strings.TrimSpace(*chatopsProvider),
+		SigningSecret: strings.TrimSpace(*chatopsSigningSecret),
+		OnDelivery:    metricsReg.RecordChatOps,
+	})
+	if err != nil {
+		log.Fatalf("init chatops notifier: %v", err)
+	}
+	defer notifier.Close()
+
 	var staticFS fs.FS
 	if *uiDir != "" {
 		staticFS = os.DirFS(*uiDir)
@@ -147,19 +191,23 @@ func main() {
 
 	srv := hub.NewServer(hub.Config{
 		HubMode:              mode,
+		DBDriver:             driver,
 		PublicHubURL:         *publicURL,
 		AgentImage:           strings.TrimSpace(*agentImage),
 		CORSAllowedOrigins:   splitCSV(*corsOrigins),
 		SoakDuration:         soakDur,
 		RunbookSigningSecret: []byte(rbSecret),
 		Store:                st,
-		Auth:               authn,
-		Guardrails:         guardrails.NewEngine(),
-		Rules:              rules.NewEngine(),
-		Investigator:       investigator,
-		SidecarInjector:    sidecar.NewInjector(sidecar.Config{}),
-		CAPIProvisioner:    capi.NewProvisioner(),
-		RancherAdapter:     rancherAdapter,
+		Auth:                 authn,
+		Guardrails:           guardrails.NewEngine(),
+		Rules:                rules.NewEngine(),
+		Investigator:         investigator,
+		SidecarInjector:      sidecar.NewInjector(sidecar.Config{}),
+		CAPIProvisioner:      capi.NewProvisioner(),
+		RancherAdapter:       rancherAdapter,
+		Notifier:             notifier,
+		Metrics:              metricsReg,
+		MetricsBearerToken:   strings.TrimSpace(*metricsBearerToken),
 		GitBridge: gitbridge.NewBridge(gitbridge.Config{
 			GitHubToken:   *githubToken,
 			GitLabToken:   *gitlabToken,
@@ -185,7 +233,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("OpenCube Hub %s (%s mode) listening on %s", hub.Version, mode, *listen)
+		log.Printf("OpenCube Hub %s (%s mode, db=%s) listening on %s", hub.Version, mode, driver, *listen)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http listen: %v", err)
 		}

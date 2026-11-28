@@ -1,0 +1,12 @@
+.git
+.github
+bin/
+ui/node_modules/
+ui/dist/
+*.db
+*.db-shm
+*.db-wal
+opencube-gitops-repos/
+docs/screenshots/
+*.log
+.DS_Store

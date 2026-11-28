@@ -1,0 +1,340 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: guardrailpolicies.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: GuardrailPolicy
+    listKind: GuardrailPolicyList
+    plural: guardrailpolicies
+    singular: guardrailpolicy
+    shortNames: ["ocgp"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["scope", "effect"]
+              properties:
+                tenant_id:
+                  type: string
+                  default: "default"
+                description:
+                  type: string
+                scope:
+                  type: string
+                  enum: ["global", "cluster", "namespace", "label-selector"]
+                cluster_id:
+                  type: string
+                namespace:
+                  type: string
+                priority:
+                  type: integer
+                  default: 100
+                effect:
+                  type: string
+                  description: "V3 permits deny, propose, single-cluster auto-git, and guarded cross-cluster auto-git when constraints.cross_cluster is explicitly enabled"
+                  enum: ["deny", "propose", "auto-git"]
+                match:
+                  type: object
+                  properties:
+                    signals:
+                      type: array
+                      items: { type: string }
+                    actions:
+                      type: array
+                      items: { type: string }
+                    resources:
+                      type: array
+                      items: { type: string }
+                    severities:
+                      type: array
+                      items: { type: string }
+                    namespaces:
+                      type: array
+                      items: { type: string }
+                    labels:
+                      type: object
+                      additionalProperties:
+                        type: string
+                constraints:
+                  type: object
+                  properties:
+                    max_replica_delta:
+                      type: integer
+                    max_namespaces:
+                      type: integer
+                    required_reviewers:
+                      type: integer
+                    allowlisted_namespaces:
+                      type: array
+                      items: { type: string }
+                    allowlisted_runbooks:
+                      type: array
+                      items: { type: string }
+                    min_confidence:
+                      type: number
+                    require_signed_runbook:
+                      type: boolean
+                    allowed_start_utc:
+                      type: string
+                    allowed_end_utc:
+                      type: string
+                    cross_cluster:
+                      type: object
+                      properties:
+                        enabled:
+                          type: boolean
+                        max_clusters:
+                          type: integer
+                          minimum: 0
+                        canary_first:
+                          type: boolean
+                        allow_cross_cluster_auto_git:
+                          type: boolean
+                        required_quorum_reviewers:
+                          type: integer
+                          minimum: 0
+                escalation:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterregistrations.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: ClusterRegistration
+    listKind: ClusterRegistrationList
+    plural: clusterregistrations
+    singular: clusterregistration
+    shortNames: ["occr"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["distribution", "git_topology", "repo_url"]
+              properties:
+                tenant_id:
+                  type: string
+                  default: "default"
+                distribution:
+                  type: string
+                environment:
+                  type: string
+                onboarding_path:
+                  type: string
+                  enum: ["import", "capi", "rancher"]
+                rancher:
+                  type: object
+                  description: "Optional Rancher inventory metadata (Argo CD remains sole GitOps engine; Fleet is never used)"
+                  properties:
+                    cluster_id:
+                      type: string
+                    ui_url:
+                      type: string
+                git_provider:
+                  type: string
+                  enum: ["github", "gitlab", "local"]
+                git_topology:
+                  type: string
+                  enum: ["repo-per-cluster", "mono-repo", "hub-of-hubs"]
+                repo_url:
+                  type: string
+                policy_repo_url:
+                  type: string
+                base_branch:
+                  type: string
+                argo_mode:
+                  type: string
+                  enum: ["byo", "hub-managed"]
+                argo_application:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: proposals.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: Proposal
+    listKind: ProposalList
+    plural: proposals
+    singular: proposal
+    shortNames: ["ocpr"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                tenant_id: { type: string }
+                coordination_id: { type: string }
+                is_canary: { type: boolean }
+                cluster_id: { type: string }
+                rule_id: { type: string }
+                action: { type: string }
+                namespace: { type: string }
+                resource_kind: { type: string }
+                resource_name: { type: string }
+                severity: { type: string }
+                confidence: { type: number }
+                rca_summary: { type: string }
+                file_path: { type: string }
+                unified_diff: { type: string }
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: ["proposed", "merging", "denied", "approved", "synced", "rejected", "failed", "rolled_back"]
+                policy_id: { type: string }
+                effect: { type: string }
+                pr_url: { type: string }
+                argo_sync_result: { type: string }
+                merged_at: { type: string }
+                soak_until: { type: string }
+                verified_at: { type: string }
+                rollback_commit_sha: { type: string }
+                rollback_pr_url: { type: string }
+                rollback_reason: { type: string }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sidecarinjects.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: SidecarInject
+    listKind: SidecarInjectList
+    plural: sidecarinjects
+    singular: sidecarinject
+    shortNames: ["ocsi"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["cluster_id", "workload_kind", "workload_name", "enabled"]
+              properties:
+                cluster_id:
+                  type: string
+                workload_kind:
+                  type: string
+                  enum: ["Deployment", "StatefulSet", "DaemonSet", "Pod"]
+                workload_name:
+                  type: string
+                enabled:
+                  type: boolean
+                metrics_port:
+                  type: integer
+                  minimum: 1
+                  maximum: 65535
+                  default: 9090
+                log_tail_lines:
+                  type: integer
+                  minimum: 1
+                  maximum: 10000
+                  default: 200
+                service_account:
+                  type: string
+                forward_to:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: runbooks.opencube.io
+spec:
+  group: opencube.io
+  names:
+    kind: Runbook
+    listKind: RunbookList
+    plural: runbooks
+    singular: runbook
+    shortNames: ["ocrb"]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["signal_types", "action"]
+              properties:
+                tenant_id:
+                  type: string
+                  default: "default"
+                description:
+                  type: string
+                cluster_id:
+                  type: string
+                signal_types:
+                  type: array
+                  items: { type: string }
+                namespace_pattern:
+                  type: string
+                action:
+                  type: string
+                  enum: ["rightsize-memory", "scale-replicas", "rollback-image", "tune-probe", "set-env", "annotate-pod-template"]
+                patch_strategy:
+                  type: string
+                  enum: ["auto", "plain-manifest", "helm-values", "kustomize"]
+                  default: "auto"
+                patch_params:
+                  type: object
+                  additionalProperties:
+                    type: string
+                confidence:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  default: 0.9
+                priority:
+                  type: integer
+                  minimum: 0
+                  default: 100
+                signature:
+                  type: string
+                enabled:
+                  type: boolean
+                  default: true
+                created_by:
+                  type: string

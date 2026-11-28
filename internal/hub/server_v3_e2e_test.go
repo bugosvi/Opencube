@@ -269,14 +269,14 @@ func TestOpenCubeV3PlatformHardeningAndEcosystemE2E(t *testing.T) {
 	entraRetailJWT.Header["kid"] = "entra-1"
 	retailOpTok, _ := entraRetailJWT.SignedString(entraKey)
 
-	// --- Step 1: Health v0.3.0 & Provider Registry ---
+	// --- Step 1: Health & Provider Registry ---
 	var health map[string]any
-	if code := doReq(http.MethodGet, "/api/v1/health", "", nil, &health); code != http.StatusOK || health["version"] != "v0.3.0" {
-		t.Fatalf("expected health v0.3.0, got code=%d body=%+v", code, health)
+	if code := doReq(http.MethodGet, "/api/v1/health", "", nil, &health); code != http.StatusOK || health["version"] != hub.Version {
+		t.Fatalf("expected health %s, got code=%d body=%+v", hub.Version, code, health)
 	}
 	var provCat map[string]any
-	if code := doReq(http.MethodGet, "/api/v1/providers", adminTok, nil, &provCat); code != http.StatusOK || provCat["hub_version"] != "v0.3.0" {
-		t.Fatalf("expected provider registry v0.3.0, got code=%d body=%+v", code, provCat)
+	if code := doReq(http.MethodGet, "/api/v1/providers", adminTok, nil, &provCat); code != http.StatusOK || provCat["hub_version"] != hub.Version {
+		t.Fatalf("expected provider registry %s, got code=%d body=%+v", hub.Version, code, provCat)
 	}
 
 	// --- Step 2: Tenants & Hub-of-Hubs Git Org Boundary Enforcement ---

@@ -1,0 +1,78 @@
+{{- if .Values.agent.enabled }}
+{{- if and (not .Values.agent.existingSecret) .Values.agent.token }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "opencube.fullname" . }}-agent-token
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.agentSelectorLabels" . | nindent 4 }}
+type: Opaque
+stringData:
+  OPENCUBE_AGENT_TOKEN: {{ .Values.agent.token | quote }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "opencube.fullname" . }}-agent
+  labels:
+    {{- include "opencube.labels" . | nindent 4 }}
+    {{- include "opencube.agentSelectorLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "opencube.agentSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "opencube.labels" . | nindent 8 }}
+        {{- include "opencube.agentSelectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "opencube.fullname" . }}-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ .Values.agent.image.repository }}:{{ .Values.agent.image.tag }}"
+          imagePullPolicy: {{ .Values.agent.image.pullPolicy }}
+          args:
+            - "--hub-url={{ .Values.agent.hubUrl }}"
+            - "--cluster-id={{ .Values.agent.clusterId }}"
+            - "--poll-interval={{ .Values.agent.pollInterval }}"
+            - "--enable-tunnel={{ .Values.agent.enableTunnel }}"
+          {{- if or .Values.agent.existingSecret .Values.agent.token }}
+          env:
+            - name: OPENCUBE_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-agent-token" (include "opencube.fullname" .)) .Values.agent.existingSecret }}
+                  key: OPENCUBE_AGENT_TOKEN
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- if .Values.agent.spiffe.enabled }}
+          volumeMounts:
+            - name: spiffe-workload-api
+              mountPath: /run/spire/sockets
+              readOnly: true
+          {{- end }}
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+      {{- if .Values.agent.spiffe.enabled }}
+      volumes:
+        - name: spiffe-workload-api
+          csi:
+            driver: {{ .Values.agent.spiffe.csiDriver | quote }}
+            readOnly: true
+      {{- end }}
+{{- end }}
