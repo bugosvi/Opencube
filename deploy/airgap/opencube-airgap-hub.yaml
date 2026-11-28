@@ -1,0 +1,216 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opencube-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opencube-hub
+  namespace: opencube-system
+automountServiceAccountToken: false
+---
+# Populate via offline KMS / Vault / SealedSecrets prior to deployment.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opencube-airgap-secrets
+  namespace: opencube-system
+type: Opaque
+stringData:
+  OPENCUBE_SIGNING_SECRET: "REPLACE_WITH_OFFLINE_32_BYTE_RANDOM_SECRET"
+  OPENCUBE_OIDC_PROVIDERS: '[{"name":"corp-keycloak","issuer_url":"https://keycloak.airgap.internal/realms/platform","client_id":"opencube-hub","groups_claim":"groups","admin_groups":["platform-admins"],"operator_groups":["sre-operators"],"tenant_claim":"tenant"}]'
+  OPENCUBE_SPIFFE_TRUST_DOMAIN: "opencube.enterprise"
+  OPENCUBE_SPIFFE_JWKS_URL: "https://spire-server.airgap.internal:8443/keys"
+  # Optional self-hosted GitLab / GHE token on the internal network:
+  # OPENCUBE_GITLAB_TOKEN: "REPLACE_WITH_INTERNAL_GITLAB_TOKEN"
+  # Optional self-hosted vLLM / Ollama OpenAI-compatible inference endpoint (never public SaaS):
+  # OPENCUBE_LLM_ENDPOINT: "https://vllm.airgap.internal/v1/chat/completions"
+  # OPENCUBE_LLM_MODEL: "qwen2.5-coder-14b-instruct"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opencube-internal-ca-bundle
+  namespace: opencube-system
+data:
+  ca-certificates.crt: |
+    # Paste internal enterprise root CA PEM certificate(s) here
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opencube-hub-airgap-data
+  namespace: opencube-system
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencube-hub
+  namespace: opencube-system
+  labels:
+    app.kubernetes.io/name: opencube-hub
+    opencube.io/deployment-profile: airgap
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opencube-hub
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: opencube-hub
+        opencube.io/deployment-profile: airgap
+    spec:
+      serviceAccountName: opencube-hub
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hub
+          image: registry.airgap.internal/opencube/opencube-hub:v0.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--listen=:8080"
+            - "--hub-mode=multi"
+            - "--enable-dev-oidc=false"
+            - "--db=/data/opencube-hub.db"
+            - "--repos-dir=/data/gitops-repos"
+            - "--agent-image=registry.airgap.internal/opencube/opencube-agent:v0.3.0"
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/opencube/certs/ca-certificates.crt
+            - name: OPENCUBE_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: opencube-airgap-secrets
+                  key: OPENCUBE_SIGNING_SECRET
+            - name: OPENCUBE_OIDC_PROVIDERS
+              valueFrom:
+                secretKeyRef:
+                  name: opencube-airgap-secrets
+                  key: OPENCUBE_OIDC_PROVIDERS
+            - name: OPENCUBE_SPIFFE_TRUST_DOMAIN
+              valueFrom:
+                secretKeyRef:
+                  name: opencube-airgap-secrets
+                  key: OPENCUBE_SPIFFE_TRUST_DOMAIN
+            - name: OPENCUBE_SPIFFE_JWKS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: opencube-airgap-secrets
+                  key: OPENCUBE_SPIFFE_JWKS_URL
+          ports:
+            - containerPort: 8080
+              name: http
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            - name: internal-ca
+              mountPath: /etc/opencube/certs
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: opencube-hub-airgap-data
+        - name: tmp
+          emptyDir: {}
+        - name: internal-ca
+          configMap:
+            name: opencube-internal-ca-bundle
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencube-hub
+  namespace: opencube-system
+spec:
+  selector:
+    app.kubernetes.io/name: opencube-hub
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# Strict Default-Deny Public Internet Egress Policy:
+# Permits DNS + HTTPS strictly to RFC1918 private subnets (internal Git, IdP, SPIRE, Rancher, vLLM).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opencube-hub-airgap-isolation
+  namespace: opencube-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opencube-hub
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 172.16.0.0/12
+        - ipBlock:
+            cidr: 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443

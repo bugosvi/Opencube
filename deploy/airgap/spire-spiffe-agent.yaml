@@ -1,0 +1,238 @@
+# SPIRE Workload API + OpenCube Cluster Agent Manifest (Zero Static Secret Profile)
+# Expects SPIRE Server to register workload entry:
+#   SPIFFE ID: spiffe://opencube.enterprise/ns/opencube-system/sa/opencube-agent/cluster/<CLUSTER_ID>
+#   Parent ID: spiffe://opencube.enterprise/spire/agent/k8s_psat/<CLUSTER_NAME>
+#   Selectors: k8s:ns:opencube-system, k8s:sa:opencube-agent
+# Note: spire-agent runs in its own 'spire' namespace so 'opencube-system' can remain strictly PSA restricted.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opencube-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spire
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-agent
+  namespace: spire
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-config
+  namespace: spire
+data:
+  agent.conf: |
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      server_address = "spire-server.airgap.internal"
+      server_port = "8081"
+      socket_path = "/run/spire/sockets/agent.sock"
+      trust_domain = "opencube.enterprise"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+    }
+    health_checks {
+      listener_enabled = true
+      bind_address = "127.0.0.1"
+      bind_port = "8080"
+      live_path = "/live"
+      ready_path = "/ready"
+    }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: opencube-agent
+  namespace: opencube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: opencube-agent-readonly
+rules:
+  # Strictly read-only observation permissions — NEVER write/patch/delete on live cluster resources!
+  - apiGroups: [""]
+    resources: ["pods", "events", "namespaces", "nodes", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: opencube-agent-readonly
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: opencube-agent-readonly
+subjects:
+  - kind: ServiceAccount
+    name: opencube-agent
+    namespace: opencube-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: spire-agent
+  namespace: spire
+  labels:
+    app.kubernetes.io/name: spire-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spire-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spire-agent
+    spec:
+      serviceAccountName: spire-agent
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: spire-agent
+          image: registry.airgap.internal/opencube/spire-agent:1.10.3
+          imagePullPolicy: IfNotPresent
+          args: ["-config", "/run/spire/config/agent.conf"]
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 8080
+              host: 127.0.0.1
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+              host: 127.0.0.1
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: spire-config
+              mountPath: /run/spire/config
+              readOnly: true
+            - name: spire-data
+              mountPath: /run/spire/data
+            - name: spire-socket-dir
+              mountPath: /run/spire/sockets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: spire-config
+          configMap:
+            name: spire-agent-config
+        - name: spire-data
+          emptyDir: {}
+        - name: spire-socket-dir
+          hostPath:
+            path: /run/spire/sockets
+            type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencube-agent
+  namespace: opencube-system
+  labels:
+    app.kubernetes.io/name: opencube-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opencube-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: opencube-agent
+    spec:
+      serviceAccountName: opencube-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: registry.airgap.internal/opencube/opencube-agent:v0.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--hub-url=https://opencube-hub.airgap.internal:8443"
+            - "--cluster-id=REPLACE_WITH_OPENCUBE_CLUSTER_ID"
+            - "--health-addr=:8081"
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/opencube/certs/ca-certificates.crt
+            - name: SPIFFE_ENDPOINT_SOCKET
+              value: unix:///run/spire/sockets/agent.sock
+            # Alternatively, when pairing with spiffe-helper rotated JWT-SVID files:
+            # - name: OPENCUBE_SPIFFE_SVID_FILE
+            #   value: /run/spire/svids/jwt_svid.token
+          ports:
+            - containerPort: 8081
+              name: healthz
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: internal-ca
+              mountPath: /etc/opencube/certs
+              readOnly: true
+            - name: spire-agent-socket
+              mountPath: /run/spire/sockets
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: internal-ca
+          configMap:
+            name: opencube-internal-ca-bundle
+        - name: spire-agent-socket
+          hostPath:
+            path: /run/spire/sockets
+            type: Directory

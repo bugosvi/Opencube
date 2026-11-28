@@ -1,0 +1,13 @@
+# Root binaries & local runtime data
+/bin/
+/opencube
+/opencube-hub
+/opencube-agent
+*.db
+*.db-shm
+*.db-wal
+/opencube-gitops-repos/
+
+# Frontend dependencies (ui/dist is tracked for Go embed)
+ui/node_modules/
+*.tsbuildinfo
