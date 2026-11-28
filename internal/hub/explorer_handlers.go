@@ -586,7 +586,7 @@ func (s *Server) handleExplorerPodLogs(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, liveLogs)
 			return
 		}
-		if errCode == http.StatusBadRequest || errCode == http.StatusNotFound {
+		if errCode == http.StatusBadRequest || errCode == http.StatusNotFound || errCode == http.StatusForbidden {
 			w.Header().Set("X-OpenCube-Data-Source", tunnel.DataSourceLiveTunnel)
 			writeError(w, errCode, errMsg)
 			return
@@ -740,45 +740,61 @@ func (s *Server) handleExplorerPodExec(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Command is allowlisted: execute via live reverse tunnel when connected.
 	if s.shouldUseLiveTunnel(r, cls.ID) {
+		cleanCmd := strings.TrimSpace(req.Command)
 		params := map[string]string{
 			"namespace": ns,
 			"pod":       pod,
 			"container": container,
-			"command":   strings.TrimSpace(req.Command),
-		}
-		if sidecarPort > 0 {
-			params["sidecar_port"] = strconv.Itoa(sidecarPort)
+			"command":   cleanCmd,
 		}
 		var liveRes explorer.PodExecResponse
-		if liveOK, _, _ := s.callTunnelJSON(r.Context(), cls.ID, tunnel.OpPodExec, params, &liveRes); liveOK {
-			liveRes.ClusterID = cls.ID
-			resultLabel := "denied"
-			if liveRes.Allowed {
-				resultLabel = "allowed"
+		liveOK, errCode, errMsg := s.callTunnelJSON(r.Context(), cls.ID, tunnel.OpPodExec, params, &liveRes)
+		if !liveOK {
+			if errCode < 400 || errCode > 599 {
+				errCode = http.StatusBadGateway
 			}
-			evidenceBytes, _ := json.Marshal(map[string]any{
-				"namespace":   liveRes.Namespace,
-				"pod":         liveRes.Pod,
-				"container":   liveRes.Container,
-				"command":     liveRes.Command,
-				"result":      resultLabel,
-				"allowed":     liveRes.Allowed,
-				"exit_code":   liveRes.ExitCode,
-				"data_source": tunnel.DataSourceLiveTunnel,
-			})
-			s.appendAudit(r.Context(), &domain.AuditEvent{
-				TenantID:  firstNonEmpty(cls.TenantID, domain.DefaultTenantID),
-				ActorID:   princ.ActorID,
-				ActorType: string(princ.Role),
-				EventType: "pod.exec_diagnostic",
-				ClusterID: cls.ID,
-				Effect:    liveRes.GuardrailEffect,
-				Evidence:  string(evidenceBytes),
-			})
+			if strings.TrimSpace(errMsg) == "" {
+				errMsg = "live pod exec via agent reverse tunnel failed"
+			}
 			w.Header().Set("X-OpenCube-Data-Source", tunnel.DataSourceLiveTunnel)
-			writeJSON(w, http.StatusOK, liveRes)
+			writeError(w, errCode, errMsg)
 			return
 		}
+		// Enforce Hub-validated identity and guardrail metadata (never trust untrusted agent fields in audit).
+		liveRes.ClusterID = cls.ID
+		liveRes.Namespace = ns
+		liveRes.Pod = pod
+		liveRes.Container = container
+		liveRes.Command = cleanCmd
+		resultLabel := "denied"
+		auditEffect := domain.PolicyEffectDeny
+		if liveRes.Allowed {
+			resultLabel = "allowed"
+			auditEffect = domain.PolicyEffectRuntimeAllowlist
+		}
+		liveRes.GuardrailEffect = auditEffect
+		evidenceBytes, _ := json.Marshal(map[string]any{
+			"namespace":   ns,
+			"pod":         pod,
+			"container":   container,
+			"command":     cleanCmd,
+			"result":      resultLabel,
+			"allowed":     liveRes.Allowed,
+			"exit_code":   liveRes.ExitCode,
+			"data_source": tunnel.DataSourceLiveTunnel,
+		})
+		s.appendAudit(r.Context(), &domain.AuditEvent{
+			TenantID:  firstNonEmpty(cls.TenantID, domain.DefaultTenantID),
+			ActorID:   princ.ActorID,
+			ActorType: string(princ.Role),
+			EventType: "pod.exec_diagnostic",
+			ClusterID: cls.ID,
+			Effect:    auditEffect,
+			Evidence:  string(evidenceBytes),
+		})
+		w.Header().Set("X-OpenCube-Data-Source", tunnel.DataSourceLiveTunnel)
+		writeJSON(w, http.StatusOK, liveRes)
+		return
 	}
 
 	// 4. Fallback to GitOps projection diagnostic evaluator when tunnel is disconnected.

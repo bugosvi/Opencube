@@ -66,6 +66,7 @@ jobs:
           helm template opencube charts/opencube \
             --set hub.db.driver=postgres \
             --set hub.databaseUrl=postgres://opencube:pass@postgres.internal:5432/opencube \
+            --set hub.signingSecret=ci-ha-signing-secret-1234567890 \
             --set hub.replicas=2 \
             --set hub.autoscaling.enabled=true \
             --set hub.ingress.enabled=true \
@@ -74,13 +75,17 @@ jobs:
           grep -q "kind: HorizontalPodAutoscaler" /tmp/rendered-ha.yaml
           grep -q "kind: NetworkPolicy" /tmp/rendered-ha.yaml
 
-      - name: Verify SQLite Multi-Replica Safety Guard Fails
+      - name: Verify HA Safety Guards Fail
         run: |
-          if helm template opencube charts/opencube --set hub.replicas=2 --set hub.db.driver=sqlite >/dev/null 2>&1; then
+          if helm template opencube charts/opencube --set hub.replicas=2 --set hub.db.driver=sqlite --set hub.signingSecret=ci-ha-signing-secret-1234567890 >/dev/null 2>&1; then
             echo "ERROR: expected Helm chart to reject multi-replica SQLite deployment"
             exit 1
           fi
-          echo "PASS: SQLite multi-replica safety guard rejected unsafe config"
+          if helm template opencube charts/opencube --set hub.replicas=2 --set hub.db.driver=postgres --set hub.databaseUrl=postgres://u:p@pg:5432/db >/dev/null 2>&1; then
+            echo "ERROR: expected Helm chart to reject multi-replica Postgres without shared signingSecret"
+            exit 1
+          fi
+          echo "PASS: HA safety guards rejected unsafe configs"
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -130,7 +135,12 @@ jobs:
         run: |
           kubectl -n opencube-system port-forward svc/opencube-hub 18080:8080 &
           PF_PID=$!
-          trap "kill $PF_PID 2>/dev/null || true" EXIT
+          dump_diag() {
+            kill $PF_PID 2>/dev/null || true
+            kubectl -n opencube-system get pods -o wide || true
+            kubectl -n opencube-system logs -l app.kubernetes.io/part-of=opencube --tail=60 --all-containers=true || true
+          }
+          trap dump_diag EXIT
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:18080/api/v1/health | grep -q '"status":"ok"'; then
               break
@@ -169,14 +179,17 @@ jobs:
             --set agent.hubUrl="http://opencube-hub.opencube-system.svc.cluster.local:8080" \
             --wait --timeout=180s
 
+          CONNECTED=0
           for i in $(seq 1 30); do
             STATUS=$(curl -sf -H "Authorization: Bearer ${TOKEN}" \
               "http://127.0.0.1:18080/api/v1/clusters/${CLUSTER_ID}/tunnel/status")
             if echo "${STATUS}" | jq -e '.connected == true' >/dev/null; then
+              CONNECTED=1
               break
             fi
             sleep 2
           done
+          test "${CONNECTED}" -eq 1
 
           curl -sf -D /tmp/nodes-hdr.txt -H "Authorization: Bearer ${TOKEN}" \
             "http://127.0.0.1:18080/api/v1/clusters/${CLUSTER_ID}/explorer/nodes" >/dev/null

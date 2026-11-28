@@ -81,6 +81,10 @@ func TestPostgresDDLAndDriverContract(t *testing.T) {
 	if strings.Contains(redactedKV, "topsecret") || !strings.Contains(redactedKV, "password=REDACTED") {
 		t.Fatalf("expected libpq password to be redacted, got %q", redactedKV)
 	}
+	redactedQuotedKV := RedactDatabaseURL("host=pg.local user=opencube password='my secret s3cr3tval' dbname=opencube")
+	if strings.Contains(redactedQuotedKV, "secret") || strings.Contains(redactedQuotedKV, "s3cr3tval") || !strings.Contains(redactedQuotedKV, "password=REDACTED") || !strings.Contains(redactedQuotedKV, "dbname=opencube") {
+		t.Fatalf("expected quoted libpq password with spaces to be fully redacted, got %q", redactedQuotedKV)
+	}
 }
 
 func TestPostgresDuplicateOpenProposalErrorMapping(t *testing.T) {

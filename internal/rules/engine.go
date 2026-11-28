@@ -763,6 +763,7 @@ func setContainerEnv(rawYAML, containerName, envKey, envVal string) (string, err
 	for _, item := range rawEnv {
 		if m, ok := item.(map[string]any); ok {
 			if n, _ := m["name"].(string); n == envKey {
+				delete(m, "valueFrom")
 				m["value"] = envVal
 				updated = true
 				break

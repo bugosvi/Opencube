@@ -290,7 +290,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE TABLE IF NOT EXISTS runbooks (
 	id TEXT PRIMARY KEY,
 	tenant_id TEXT NOT NULL DEFAULT 'default',
-	name TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	cluster_id TEXT NOT NULL DEFAULT '',
 	signal_types_json TEXT NOT NULL DEFAULT '[]',
@@ -305,7 +305,8 @@ CREATE TABLE IF NOT EXISTS runbooks (
 	enabled INTEGER NOT NULL DEFAULT 1,
 	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
+	updated_at TEXT NOT NULL,
+	UNIQUE(tenant_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS sidecar_bindings (
@@ -647,6 +648,11 @@ func (s *sqlCore) ImportClusterTx(ctx context.Context, singleClusterMode bool, c
 	defer func() { _ = tx.Rollback() }()
 
 	if singleClusterMode {
+		if s.isPostgres {
+			if _, err := s.txExec(ctx, tx, `SELECT pg_advisory_xact_lock(?)`, pgAdvisoryLockSingleCluster); err != nil {
+				return err
+			}
+		}
 		var cnt int
 		if err := s.txQueryRow(ctx, tx, `SELECT COUNT(*) FROM clusters`).Scan(&cnt); err != nil {
 			return err
@@ -658,7 +664,11 @@ func (s *sqlCore) ImportClusterTx(ctx context.Context, singleClusterMode bool, c
 
 	c.TenantID = normTenant(c.TenantID)
 	var maxClusters int
-	if err := s.txQueryRow(ctx, tx, `SELECT max_clusters FROM tenants WHERE id = ?`, c.TenantID).Scan(&maxClusters); err != nil {
+	tenantQuery := `SELECT max_clusters FROM tenants WHERE id = ?`
+	if s.isPostgres {
+		tenantQuery += ` FOR UPDATE`
+	}
+	if err := s.txQueryRow(ctx, tx, tenantQuery, c.TenantID).Scan(&maxClusters); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: tenant %q", ErrNotFound, c.TenantID)
 		}
@@ -1791,7 +1801,11 @@ func (s *sqlCore) RecordApprovalAndMaybeClaimMerge(ctx context.Context, proposal
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := s.txQueryRow(ctx, tx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, proposalID)
+	propQuery := `SELECT ` + proposalColumns + ` FROM proposals WHERE id = ?`
+	if s.isPostgres {
+		propQuery += ` FOR UPDATE`
+	}
+	row := s.txQueryRow(ctx, tx, propQuery, proposalID)
 	p, err := scanProposal(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1888,13 +1902,14 @@ func (s *sqlCore) FindOpenProposal(ctx context.Context, clusterID, namespace, re
 	return &p, nil
 }
 
-// FindRecentAutoGitProposal returns the most recent completed auto-git proposal for the given
-// workload and action whose UpdatedAt is at or after `since`, or ErrNotFound if none exists.
+// FindRecentAutoGitProposal returns the most recent completed or rolled-back auto-git proposal for
+// the given workload and action whose UpdatedAt is at or after `since`, or ErrNotFound if none exists.
+// Including 'rolled_back' prevents an infinite auto-merge <-> auto-rollback thrashing loop.
 func (s *sqlCore) FindRecentAutoGitProposal(ctx context.Context, clusterID, namespace, resourceName, action string, since time.Time) (*domain.Proposal, error) {
 	rows, err := s.query(ctx, `
 		SELECT `+proposalColumns+` FROM proposals
 		WHERE cluster_id = ? AND namespace = ? AND resource_name = ? AND action = ?
-		  AND effect = 'auto-git' AND status IN ('approved', 'synced')
+		  AND effect = 'auto-git' AND status IN ('approved', 'synced', 'rolled_back')
 		ORDER BY updated_at DESC LIMIT 10
 	`, clusterID, namespace, resourceName, action)
 	if err != nil {
@@ -2534,9 +2549,14 @@ func (s *sqlCore) UpsertRunbookChecked(ctx context.Context, rb *domain.Runbook, 
 	defer func() { _ = tx.Rollback() }()
 
 	var existingID, existingTenant string
-	err = s.txQueryRow(ctx, tx, `SELECT id, tenant_id FROM runbooks WHERE name = ?`, rb.Name).Scan(&existingID, &existingTenant)
+	var existingSigVerified int
+	lookupQuery := `SELECT id, tenant_id, signature_verified FROM runbooks WHERE tenant_id = ? AND name = ?`
+	if s.isPostgres {
+		lookupQuery += ` FOR UPDATE`
+	}
+	err = s.txQueryRow(ctx, tx, lookupQuery, rb.TenantID, rb.Name).Scan(&existingID, &existingTenant, &existingSigVerified)
 	if err == nil {
-		if !isPlatformAdmin && normTenant(existingTenant) != normTenant(callerTenantID) {
+		if !isPlatformAdmin && (normTenant(existingTenant) != normTenant(callerTenantID) || existingSigVerified == 1) {
 			return ErrRunbookOwnershipConflict
 		}
 		rb.ID = existingID
@@ -2544,14 +2564,13 @@ func (s *sqlCore) UpsertRunbookChecked(ctx context.Context, rb *domain.Runbook, 
 		return err
 	}
 
-	_, err = s.txExec(ctx, tx, `
+	upsertSQL := `
 		INSERT INTO runbooks (
 			id, tenant_id, name, description, cluster_id, signal_types_json, namespace_pattern,
 			action, patch_strategy, patch_params_json, confidence, priority,
 			signature, signature_verified, enabled, created_by, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET
-			tenant_id = excluded.tenant_id,
+		ON CONFLICT(tenant_id, name) DO UPDATE SET
 			description = excluded.description,
 			cluster_id = excluded.cluster_id,
 			signal_types_json = excluded.signal_types_json,
@@ -2564,12 +2583,20 @@ func (s *sqlCore) UpsertRunbookChecked(ctx context.Context, rb *domain.Runbook, 
 			signature = excluded.signature,
 			signature_verified = excluded.signature_verified,
 			enabled = excluded.enabled,
-			updated_at = excluded.updated_at
-	`, rb.ID, rb.TenantID, rb.Name, rb.Description, rb.ClusterID, string(sigTypesJSON), rb.NamespacePattern,
+			updated_at = excluded.updated_at`
+	if !isPlatformAdmin {
+		upsertSQL += ` WHERE runbooks.tenant_id = excluded.tenant_id AND runbooks.signature_verified = 0`
+	}
+	res, err := s.txExec(ctx, tx, upsertSQL, rb.ID, rb.TenantID, rb.Name, rb.Description, rb.ClusterID, string(sigTypesJSON), rb.NamespacePattern,
 		rb.Action, rb.PatchStrategy, string(paramsJSON), rb.Confidence, rb.Priority,
 		rb.Signature, sigVerifiedInt, enabledInt, rb.CreatedBy, fmtTime(rb.CreatedAt), fmtTime(rb.UpdatedAt))
 	if err != nil {
 		return err
+	}
+	if !isPlatformAdmin {
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrRunbookOwnershipConflict
+		}
 	}
 	return tx.Commit()
 }

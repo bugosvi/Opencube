@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -20,12 +22,12 @@ import (
 )
 
 const (
-	pkceMaxPendingFlows = 2048
-	pkceStateTTL        = 10 * time.Minute
-	pkceHandoffTTL      = 60 * time.Second
-	pkceDiscoveryTTL    = 15 * time.Minute
-	pkceSessionTTL      = 8 * time.Hour
-	pkceMaxTokenBody    = 256 << 10 // 256 KiB
+	pkceMaxReplayEntries = 4096
+	pkceStateTTL         = 10 * time.Minute
+	pkceHandoffTTL       = 60 * time.Second
+	pkceDiscoveryTTL     = 15 * time.Minute
+	pkceSessionTTL       = 8 * time.Hour
+	pkceMaxTokenBody     = 256 << 10 // 256 KiB
 )
 
 var (
@@ -45,14 +47,14 @@ type oidcDiscoveryDoc struct {
 }
 
 type pkcePendingFlow struct {
-	CookieSecret   string
-	CodeVerifier   string
-	Nonce          string
-	ProviderName   string
-	ProviderIssuer string
-	RedirectURI    string
-	ReturnTo       string
-	ExpiresAt      time.Time
+	State          string    `json:"s"`
+	CodeVerifier   string    `json:"v"`
+	Nonce          string    `json:"n"`
+	ProviderName   string    `json:"p"`
+	ProviderIssuer string    `json:"i"`
+	RedirectURI    string    `json:"r"`
+	ReturnTo       string    `json:"t"`
+	ExpiresAt      time.Time `json:"e"`
 }
 
 // PKCESession holds a Hub session JWT and authenticated principal minted after OIDC PKCE login.
@@ -62,25 +64,116 @@ type PKCESession struct {
 	Principal *Principal `json:"principal"`
 }
 
-type pkceHandoffEntry struct {
-	Session   PKCESession
-	ExpiresAt time.Time
+type pkceHandoffPayload struct {
+	JTI       string      `json:"j"`
+	Session   PKCESession `json:"s"`
+	ExpiresAt time.Time   `json:"e"`
 }
 
 type pkceManager struct {
-	mu        sync.Mutex
-	flows     map[string]pkcePendingFlow
-	handoffs  map[string]pkceHandoffEntry
-	discoMu   sync.RWMutex
-	discovery map[string]oidcDiscoveryDoc
+	mu           sync.Mutex
+	usedStates   map[string]time.Time
+	usedHandoffs map[string]time.Time
+	discoMu      sync.RWMutex
+	discovery    map[string]oidcDiscoveryDoc
 }
 
 func newPKCEManager() *pkceManager {
 	return &pkceManager{
-		flows:     make(map[string]pkcePendingFlow),
-		handoffs:  make(map[string]pkceHandoffEntry),
-		discovery: make(map[string]oidcDiscoveryDoc),
+		usedStates:   make(map[string]time.Time),
+		usedHandoffs: make(map[string]time.Time),
+		discovery:    make(map[string]oidcDiscoveryDoc),
 	}
+}
+
+func (a *Authenticator) derivePKCEKey(purpose string) ([]byte, error) {
+	if a == nil || len(a.cfg.SigningSecret) == 0 {
+		return nil, errors.New("signing secret is required for OIDC PKCE")
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("opencube:oidc:" + purpose + ":v1:"))
+	_, _ = h.Write(a.cfg.SigningSecret)
+	return h.Sum(nil), nil
+}
+
+func (a *Authenticator) sealPKCEPayload(purpose string, v any) (string, error) {
+	key, err := a.derivePKCEKey(purpose)
+	if err != nil {
+		return "", err
+	}
+	plain, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plain, []byte(purpose))
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func (a *Authenticator) openPKCEPayload(purpose, token string, out any) error {
+	key, err := a.derivePKCEKey(purpose)
+	if err != nil {
+		return err
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
+	if err != nil {
+		return errors.New("malformed sealed payload")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns+gcm.Overhead() {
+		return errors.New("truncated sealed payload")
+	}
+	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], []byte(purpose))
+	if err != nil {
+		return errors.New("sealed payload authentication failed")
+	}
+	return json.Unmarshal(plain, out)
+}
+
+func markReplayConsumed(cache map[string]time.Time, key string, exp, now time.Time) bool {
+	for k, v := range cache {
+		if now.After(v) {
+			delete(cache, k)
+		}
+	}
+	if _, seen := cache[key]; seen {
+		return false
+	}
+	if len(cache) >= pkceMaxReplayEntries {
+		// Evict earliest-expiring entry to keep memory strictly bounded.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range cache {
+			if oldestKey == "" || v.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v
+			}
+		}
+		if oldestKey != "" {
+			delete(cache, oldestKey)
+		}
+	}
+	cache[key] = exp
+	return true
 }
 
 // GeneratePKCE creates a cryptographically random RFC 7636 verifier (32 random bytes -> base64url)
@@ -104,7 +197,7 @@ func randomBase64URL(nBytes int) (string, error) {
 }
 
 // ValidateReturnTo enforces a strict same-origin relative path, blocking open redirects
-// such as "https://evil.com", "//evil.com", "/\\evil.com", or header injection newlines.
+// such as "https://evil.com", "//evil.com", "/\\evil.com", fragments ('#'), or header injection newlines.
 func ValidateReturnTo(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
@@ -113,7 +206,7 @@ func ValidateReturnTo(raw string) (string, error) {
 	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
 		return "", ErrInvalidReturnTo
 	}
-	if strings.ContainsAny(p, "\\\r\n\x00") {
+	if strings.ContainsAny(p, "#\\\r\n\x00") {
 		return "", ErrInvalidReturnTo
 	}
 	for _, r := range p {
@@ -122,7 +215,7 @@ func ValidateReturnTo(raw string) (string, error) {
 		}
 	}
 	u, err := url.Parse(p)
-	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Fragment != "" {
 		return "", ErrInvalidReturnTo
 	}
 	return p, nil
@@ -210,8 +303,11 @@ func (a *Authenticator) discoverOIDC(ctx context.Context, prov OIDCProviderConfi
 }
 
 // StartOIDCLogin initiates an OIDC Authorization Code + PKCE (S256) flow, returning the
-// IdP authorization redirect URL, CSRF state, and HttpOnly cookie secret.
-func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer, redirectURI, returnTo string) (authURL, state, cookieSecret string, err error) {
+// IdP authorization redirect URL, CSRF state, and AES-256-GCM sealed HttpOnly cookie token.
+// Because pending flow state is authenticated and encrypted in the browser cookie using the
+// shared SigningSecret, login->callback works seamlessly across HA Hub replicas with zero
+// server-side memory allocation (immune to unauthenticated flow-flood DoS).
+func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer, redirectURI, returnTo string) (authURL, state, cookieToken string, err error) {
 	prov, err := a.resolveOIDCProviderForLogin(providerNameOrIssuer)
 	if err != nil {
 		return "", "", "", err
@@ -229,10 +325,6 @@ func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer
 	if err != nil {
 		return "", "", "", err
 	}
-	cookieSecret, err = randomBase64URL(32)
-	if err != nil {
-		return "", "", "", err
-	}
 	nonce, err := randomBase64URL(24)
 	if err != nil {
 		return "", "", "", err
@@ -241,7 +333,7 @@ func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer
 	safeReturnTo := SanitizeReturnTo(returnTo)
 	now := time.Now().UTC()
 	flow := pkcePendingFlow{
-		CookieSecret:   cookieSecret,
+		State:          state,
 		CodeVerifier:   verifier,
 		Nonce:          nonce,
 		ProviderName:   prov.Name,
@@ -250,19 +342,10 @@ func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer
 		ReturnTo:       safeReturnTo,
 		ExpiresAt:      now.Add(pkceStateTTL),
 	}
-
-	a.pkce.mu.Lock()
-	for k, v := range a.pkce.flows {
-		if now.After(v.ExpiresAt) {
-			delete(a.pkce.flows, k)
-		}
+	cookieToken, err = a.sealPKCEPayload("pkce-flow", flow)
+	if err != nil {
+		return "", "", "", fmt.Errorf("seal oidc state cookie: %w", err)
 	}
-	if len(a.pkce.flows) >= pkceMaxPendingFlows {
-		a.pkce.mu.Unlock()
-		return "", "", "", errors.New("too many pending OIDC login flows; try again shortly")
-	}
-	a.pkce.flows[state] = flow
-	a.pkce.mu.Unlock()
 
 	u, err := url.Parse(doc.AuthorizationEndpoint)
 	if err != nil {
@@ -279,29 +362,33 @@ func (a *Authenticator) StartOIDCLogin(ctx context.Context, providerNameOrIssuer
 	q.Set("code_challenge_method", "S256")
 	u.RawQuery = q.Encode()
 
-	return u.String(), state, cookieSecret, nil
+	return u.String(), state, cookieToken, nil
 }
 
-// ConsumePKCEState atomically consumes a pending PKCE login state on first use and validates
-// both expiration and the bound HttpOnly CSRF cookie secret.
+// ConsumePKCEState decrypts and authenticates the sealed HttpOnly CSRF cookie, validates
+// expiration and state binding, and rejects replayed states within their TTL.
 func (a *Authenticator) ConsumePKCEState(state, cookieToken string) (pkcePendingFlow, error) {
 	state = strings.TrimSpace(state)
 	cookieToken = strings.TrimSpace(cookieToken)
 	if state == "" || cookieToken == "" {
 		return pkcePendingFlow{}, ErrInvalidPKCEState
 	}
-	now := time.Now().UTC()
-	a.pkce.mu.Lock()
-	flow, exists := a.pkce.flows[state]
-	if exists {
-		delete(a.pkce.flows, state)
-	}
-	a.pkce.mu.Unlock()
-
-	if !exists || now.After(flow.ExpiresAt) {
+	var flow pkcePendingFlow
+	if err := a.openPKCEPayload("pkce-flow", cookieToken, &flow); err != nil {
 		return pkcePendingFlow{}, ErrInvalidPKCEState
 	}
-	if subtle.ConstantTimeCompare([]byte(flow.CookieSecret), []byte(cookieToken)) != 1 {
+	now := time.Now().UTC()
+	if flow.State == "" || now.After(flow.ExpiresAt) {
+		return pkcePendingFlow{}, ErrInvalidPKCEState
+	}
+	if subtle.ConstantTimeCompare([]byte(flow.State), []byte(state)) != 1 {
+		return pkcePendingFlow{}, ErrInvalidPKCEState
+	}
+
+	a.pkce.mu.Lock()
+	ok := markReplayConsumed(a.pkce.usedStates, state, flow.ExpiresAt, now)
+	a.pkce.mu.Unlock()
+	if !ok {
 		return pkcePendingFlow{}, ErrInvalidPKCEState
 	}
 	return flow, nil
@@ -377,23 +464,14 @@ func (a *Authenticator) CompleteOIDCCallback(ctx context.Context, state, cookieT
 	if err != nil {
 		return "", "", nil, err
 	}
-	handoffCode, err = randomBase64URL(32)
+	jti, err := randomBase64URL(24)
 	if err != nil {
 		return "", "", nil, err
 	}
 
 	now := time.Now().UTC()
-	a.pkce.mu.Lock()
-	for k, v := range a.pkce.handoffs {
-		if now.After(v.ExpiresAt) {
-			delete(a.pkce.handoffs, k)
-		}
-	}
-	if len(a.pkce.handoffs) >= pkceMaxPendingFlows {
-		a.pkce.mu.Unlock()
-		return "", "", nil, errors.New("too many pending OIDC handoff codes; try again shortly")
-	}
-	a.pkce.handoffs[handoffCode] = pkceHandoffEntry{
+	payload := pkceHandoffPayload{
+		JTI: jti,
 		Session: PKCESession{
 			Token:     sessionToken,
 			ExpiresAt: expiresAt,
@@ -401,7 +479,10 @@ func (a *Authenticator) CompleteOIDCCallback(ctx context.Context, state, cookieT
 		},
 		ExpiresAt: now.Add(pkceHandoffTTL),
 	}
-	a.pkce.mu.Unlock()
+	handoffCode, err = a.sealPKCEPayload("pkce-handoff", payload)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("seal oidc handoff token: %w", err)
+	}
 
 	return handoffCode, flow.ReturnTo, principal, nil
 }
@@ -478,23 +559,27 @@ func (a *Authenticator) verifyOIDCIDTokenWithNonce(ctx context.Context, prov OID
 	}, nil
 }
 
-// ExchangePKCEHandoff consumes a single-use handoff code within its 60s TTL and returns the session JWT.
+// ExchangePKCEHandoff decrypts and consumes a single-use 60s handoff token and returns the session JWT.
 func (a *Authenticator) ExchangePKCEHandoff(handoffCode string) (*PKCESession, error) {
 	code := strings.TrimSpace(handoffCode)
 	if code == "" {
 		return nil, ErrInvalidHandoff
 	}
-	now := time.Now().UTC()
-	a.pkce.mu.Lock()
-	entry, ok := a.pkce.handoffs[code]
-	if ok {
-		delete(a.pkce.handoffs, code)
-	}
-	a.pkce.mu.Unlock()
-
-	if !ok || now.After(entry.ExpiresAt) {
+	var payload pkceHandoffPayload
+	if err := a.openPKCEPayload("pkce-handoff", code, &payload); err != nil {
 		return nil, ErrInvalidHandoff
 	}
-	sess := entry.Session
+	now := time.Now().UTC()
+	if payload.JTI == "" || now.After(payload.ExpiresAt) {
+		return nil, ErrInvalidHandoff
+	}
+
+	a.pkce.mu.Lock()
+	ok := markReplayConsumed(a.pkce.usedHandoffs, payload.JTI, payload.ExpiresAt, now)
+	a.pkce.mu.Unlock()
+	if !ok {
+		return nil, ErrInvalidHandoff
+	}
+	sess := payload.Session
 	return &sess, nil
 }

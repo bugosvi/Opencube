@@ -41,6 +41,25 @@ import { TopBar } from './components/TopBar';
 
 const TOKEN_KEY = 'opencube_v1_token';
 
+// Deduplicate single-use #oidc_handoff exchanges across React <StrictMode> double-mounts.
+let activeHandoffPromise: Promise<{ token: string; principal?: Principal }> | null = null;
+function consumeOIDCHandoffFromHash(): Promise<{ token: string; principal?: Principal }> | null {
+  if (activeHandoffPromise) return activeHandoffPromise;
+  if (typeof window === 'undefined' || !window.location.hash.includes('oidc_handoff=')) {
+    return null;
+  }
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const code = hashParams.get('oidc_handoff');
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  if (!code) return null;
+  const p = apiFetch<{ token: string; principal?: Principal }>('/api/v1/auth/oidc/exchange', '', {
+    method: 'POST',
+    body: JSON.stringify({ handoff_code: code }),
+  });
+  activeHandoffPromise = p;
+  return p;
+}
+
 const EXPLORER_SECTIONS: ReadonlySet<NavSection> = new Set<NavSection>([
   'explorer-dashboard',
   'explorer-nodes',
@@ -133,32 +152,27 @@ export default function App() {
         // non-fatal
       });
 
-    if (typeof window !== 'undefined' && window.location.hash.includes('oidc_handoff=')) {
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-      const code = hashParams.get('oidc_handoff');
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-      if (code) {
-        setLoginBusy(true);
-        setAuthError('');
-        void apiFetch<{ token: string; principal?: Principal }>('/api/v1/auth/oidc/exchange', '', {
-          method: 'POST',
-          body: JSON.stringify({ handoff_code: code }),
+    const handoffPromise = consumeOIDCHandoffFromHash();
+    if (handoffPromise) {
+      setLoginBusy(true);
+      setAuthError('');
+      void handoffPromise
+        .then((res) => {
+          if (cancelled) return;
+          activeHandoffPromise = null;
+          localStorage.setItem(TOKEN_KEY, res.token);
+          setToken(res.token);
+          if (res.principal) setPrincipal(res.principal);
         })
-          .then((res) => {
-            if (cancelled) return;
-            localStorage.setItem(TOKEN_KEY, res.token);
-            setToken(res.token);
-            if (res.principal) setPrincipal(res.principal);
-          })
-          .catch((err: unknown) => {
-            if (!cancelled) {
-              setAuthError(err instanceof Error ? err.message : 'OIDC SSO handoff exchange failed');
-            }
-          })
-          .finally(() => {
-            if (!cancelled) setLoginBusy(false);
-          });
-      }
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            activeHandoffPromise = null;
+            setAuthError(err instanceof Error ? err.message : 'OIDC SSO handoff exchange failed');
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoginBusy(false);
+        });
     }
     return () => {
       cancelled = true;

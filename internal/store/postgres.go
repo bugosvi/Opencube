@@ -166,14 +166,57 @@ func RedactDatabaseURL(raw string) string {
 		}
 		return u.String()
 	}
-	// Redact password=... in libpq key=value strings
-	parts := strings.Fields(trimmed)
-	for i, p := range parts {
-		if strings.HasPrefix(strings.ToLower(p), "password=") {
-			parts[i] = "password=REDACTED"
+	// Redact password=... (including single/double-quoted values containing spaces) in libpq key=value strings.
+	var out strings.Builder
+	i := 0
+	for i < len(trimmed) {
+		// Copy whitespace as-is.
+		for i < len(trimmed) && (trimmed[i] == ' ' || trimmed[i] == '\t' || trimmed[i] == '\n' || trimmed[i] == '\r') {
+			out.WriteByte(trimmed[i])
+			i++
+		}
+		if i >= len(trimmed) {
+			break
+		}
+		keyStart := i
+		for i < len(trimmed) && trimmed[i] != '=' && trimmed[i] != ' ' && trimmed[i] != '\t' {
+			i++
+		}
+		if i >= len(trimmed) || trimmed[i] != '=' {
+			out.WriteString(trimmed[keyStart:i])
+			continue
+		}
+		key := trimmed[keyStart:i]
+		i++ // skip '='
+		valStart := i
+		if i < len(trimmed) && (trimmed[i] == '\'' || trimmed[i] == '"') {
+			quote := trimmed[i]
+			i++
+			for i < len(trimmed) {
+				if trimmed[i] == '\\' && i+1 < len(trimmed) {
+					i += 2
+					continue
+				}
+				if trimmed[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < len(trimmed) && trimmed[i] != ' ' && trimmed[i] != '\t' && trimmed[i] != '\n' && trimmed[i] != '\r' {
+				i++
+			}
+		}
+		if strings.EqualFold(key, "password") {
+			out.WriteString("password=REDACTED")
+		} else {
+			out.WriteString(key)
+			out.WriteByte('=')
+			out.WriteString(trimmed[valStart:i])
 		}
 	}
-	return strings.Join(parts, " ")
+	return out.String()
 }
 
 // PostgresDDLStatements returns the ordered, idempotent PostgreSQL DDL statements
@@ -349,7 +392,7 @@ func PostgresDDLStatements() []string {
 		`CREATE TABLE IF NOT EXISTS runbooks (
 	id TEXT PRIMARY KEY,
 	tenant_id TEXT NOT NULL DEFAULT 'default',
-	name TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	cluster_id TEXT NOT NULL DEFAULT '',
 	signal_types_json TEXT NOT NULL DEFAULT '[]',
@@ -364,7 +407,8 @@ func PostgresDDLStatements() []string {
 	enabled INTEGER NOT NULL DEFAULT 1,
 	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL
+	updated_at TEXT NOT NULL,
+	UNIQUE(tenant_id, name)
 )`,
 		`CREATE TABLE IF NOT EXISTS sidecar_bindings (
 	id TEXT PRIMARY KEY,
@@ -406,17 +450,25 @@ func PostgresDDLStatements() []string {
 		`ALTER TABLE proposals ADD COLUMN IF NOT EXISTS rollback_commit_sha TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE proposals ADD COLUMN IF NOT EXISTS rollback_pr_url TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE proposals ADD COLUMN IF NOT EXISTS rollback_reason TEXT NOT NULL DEFAULT ''`,
-		// Database-enforced append-only audit immutability trigger
+		// Database-enforced append-only audit immutability trigger (created idempotently without ever dropping an active trigger)
 		`CREATE OR REPLACE FUNCTION opencube_prevent_audit_mutation()
 RETURNS trigger AS $$
 BEGIN
 	RAISE EXCEPTION 'audit_events table is immutable: % forbidden', TG_OP;
 END;
 $$ LANGUAGE plpgsql`,
-		`DROP TRIGGER IF EXISTS prevent_audit_mutation ON audit_events`,
-		`CREATE TRIGGER prevent_audit_mutation
-BEFORE UPDATE OR DELETE ON audit_events
-FOR EACH ROW EXECUTE FUNCTION opencube_prevent_audit_mutation()`,
+		`DO $$
+BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM pg_trigger
+		WHERE tgname = 'prevent_audit_mutation'
+		  AND tgrelid = 'audit_events'::regclass
+	) THEN
+		CREATE TRIGGER prevent_audit_mutation
+		BEFORE UPDATE OR DELETE ON audit_events
+		FOR EACH ROW EXECUTE FUNCTION opencube_prevent_audit_mutation();
+	END IF;
+END $$`,
 		// Partial unique & operational indexes matching SQLite parity
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_open_unique ON proposals(cluster_id, namespace, resource_name, action) WHERE status IN ('proposed', 'merging')`,
 		`CREATE INDEX IF NOT EXISTS idx_clusters_tenant_id ON clusters(tenant_id)`,
@@ -438,15 +490,35 @@ FOR EACH ROW EXECUTE FUNCTION opencube_prevent_audit_mutation()`,
 	}
 }
 
+const (
+	pgAdvisoryLockMigrate       int64 = 70636265
+	pgAdvisoryLockSingleCluster int64 = 70636266
+)
+
 func (s *PostgresStore) migrate(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire postgres migration connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, pgAdvisoryLockMigrate); err != nil {
+		return fmt.Errorf("acquire postgres migration advisory lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, pgAdvisoryLockMigrate)
+	}()
+
 	for i, stmt := range PostgresDDLStatements() {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migrate postgres schema statement %d: %w", i+1, err)
 		}
 	}
-	if _, err := s.exec(ctx, `
+	if _, err := conn.ExecContext(ctx, `
 		INSERT INTO tenants (id, name, slug, global_policy_repo_url, allowed_git_orgs_json, max_clusters, created_at)
-		VALUES (?, ?, ?, '', '[]', 0, ?)
+		VALUES ($1, $2, $3, '', '[]', 0, $4)
 		ON CONFLICT (id) DO NOTHING
 	`, domain.DefaultTenantID, "Default Platform Tenant", domain.DefaultTenantID, fmtTime(time.Now().UTC())); err != nil {
 		return fmt.Errorf("seed default tenant in postgres: %w", err)

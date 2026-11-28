@@ -112,4 +112,26 @@ func TestNormalizeRoutePreventsCardinalityExplosion(t *testing.T) {
 	if got := NormalizeRoute("", "/api/v1/proposals/prp-a1b2c3d4/approve"); got != "/api/v1/proposals/:id/approve" {
 		t.Fatalf("expected dynamic proposal ID normalized, got %q", got)
 	}
+	if got := NormalizeRoute("", "/random-unauthenticated-probe-9999"); got != "/unmatched" {
+		t.Fatalf("expected unknown non-API path collapsed to /unmatched, got %q", got)
+	}
+	if got := NormalizeRoute("", "/api/v1/nonexistent/probe/12345"); got != "/api/unmatched" {
+		t.Fatalf("expected unknown API path collapsed to /api/unmatched, got %q", got)
+	}
+
+	reg := NewRegistry()
+	mw := reg.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	for i := 0; i < 200; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("CUSTOMMETHOD", "/rand-"+strings.Repeat("x", (i%20)+1)+"/"+string(rune('a'+(i%26))), nil)
+		mw.ServeHTTP(rec, req)
+	}
+	var buf bytes.Buffer
+	_ = reg.RenderPrometheus(&buf)
+	out := buf.String()
+	if !strings.Contains(out, `opencube_http_requests_total{method="OTHER",route="/unmatched",status="404"} 200`) {
+		t.Fatalf("expected 200 random requests collapsed into single OTHER+/unmatched series, got:\n%s", out)
+	}
 }

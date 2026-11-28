@@ -55,11 +55,15 @@ type Config struct {
 }
 
 type Runtime struct {
-	cfg        Config
-	hubClient  *http.Client
-	kubeClient *http.Client
-	prom       *signals.PrometheusAdapter
-	seenUIDs   map[string]time.Time
+	cfg           Config
+	hubClient     *http.Client
+	kubeClient    *http.Client
+	prom          *signals.PrometheusAdapter
+	seenUIDs      map[string]time.Time
+	kubeTokenFile string
+	kubeTokenMu   sync.Mutex
+	kubeTokenVal  string
+	kubeTokenAt   time.Time
 }
 
 func NewRuntime(cfg Config) *Runtime {
@@ -67,7 +71,7 @@ func NewRuntime(cfg Config) *Runtime {
 		cfg.PollInterval = 15 * time.Second
 	}
 	if cfg.Version == "" {
-		cfg.Version = "v0.3.0"
+		cfg.Version = "v0.4.0"
 	}
 	if cfg.SPIFFEAudience == "" {
 		cfg.SPIFFEAudience = "opencube-hub"
@@ -78,8 +82,10 @@ func NewRuntime(cfg Config) *Runtime {
 	if cfg.ServiceAccount == "" {
 		cfg.ServiceAccount = "system:serviceaccount:opencube-system:opencube-agent"
 	}
+	kubeTokenFile := ""
 	if cfg.KubeAPIURL == "" && os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
 		cfg.KubeAPIURL = fmt.Sprintf("https://%s:%s", os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT"))
+		kubeTokenFile = inClusterToken
 		if rawTok, err := os.ReadFile(inClusterToken); err == nil {
 			cfg.KubeBearerTok = strings.TrimSpace(string(rawTok))
 		}
@@ -100,11 +106,14 @@ func NewRuntime(cfg Config) *Runtime {
 	}
 
 	return &Runtime{
-		cfg:        cfg,
-		hubClient:  hubClient,
-		kubeClient: kubeClient,
-		prom:       signals.NewPrometheusAdapter(hubClient),
-		seenUIDs:   make(map[string]time.Time),
+		cfg:           cfg,
+		hubClient:     hubClient,
+		kubeClient:    kubeClient,
+		prom:          signals.NewPrometheusAdapter(hubClient),
+		seenUIDs:      make(map[string]time.Time),
+		kubeTokenFile: kubeTokenFile,
+		kubeTokenVal:  cfg.KubeBearerTok,
+		kubeTokenAt:   time.Now(),
 	}
 }
 
@@ -356,13 +365,35 @@ func (rt *Runtime) fetchK8sWarningEvents(ctx context.Context, now time.Time) ([]
 	return out, nil
 }
 
+const kubeTokenReloadInterval = 30 * time.Second
+
+// kubeBearerToken returns the current Kubernetes API bearer token, reloading the
+// in-cluster projected ServiceAccount token file periodically so kubelet token rotation
+// (~1h TTL) never breaks live polling or reverse-tunnel Explorer operations.
+func (rt *Runtime) kubeBearerToken() string {
+	if rt.kubeTokenFile == "" {
+		return rt.cfg.KubeBearerTok
+	}
+	rt.kubeTokenMu.Lock()
+	defer rt.kubeTokenMu.Unlock()
+	if rt.kubeTokenVal == "" || time.Since(rt.kubeTokenAt) >= kubeTokenReloadInterval {
+		if rawTok, err := os.ReadFile(rt.kubeTokenFile); err == nil {
+			if trimmed := strings.TrimSpace(string(rawTok)); trimmed != "" {
+				rt.kubeTokenVal = trimmed
+			}
+		}
+		rt.kubeTokenAt = time.Now()
+	}
+	return rt.kubeTokenVal
+}
+
 func (rt *Runtime) getKube(ctx context.Context, apiPath string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(rt.cfg.KubeAPIURL, "/")+apiPath, nil)
 	if err != nil {
 		return nil, err
 	}
-	if rt.cfg.KubeBearerTok != "" {
-		req.Header.Set("Authorization", "Bearer "+rt.cfg.KubeBearerTok)
+	if tok := rt.kubeBearerToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := rt.kubeClient.Do(req)
 	if err != nil {

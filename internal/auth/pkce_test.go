@@ -159,8 +159,8 @@ func TestPKCERoundTripAndSecurityChecks(t *testing.T) {
 		t.Fatalf("expected sanitized provider without client_secret, got %+v", provs)
 	}
 
-	// Open-redirect protection checks
-	for _, bad := range []string{"https://evil.com", "//evil.com/x", "/\\evil.com", "/ok\r\nSet-Cookie: a=b"} {
+	// Open-redirect and fragment injection protection checks
+	for _, bad := range []string{"https://evil.com", "//evil.com/x", "/\\evil.com", "/ok\r\nSet-Cookie: a=b", "/clusters#frag"} {
 		if _, err := ValidateReturnTo(bad); !errors.Is(err, ErrInvalidReturnTo) {
 			t.Errorf("expected ValidateReturnTo(%q) to fail, got %v", bad, err)
 		}

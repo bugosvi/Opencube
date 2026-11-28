@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -174,7 +175,21 @@ func (rt *Runtime) runTunnelSession(ctx context.Context) (bool, error) {
 
 		select {
 		case sem <- struct{}{}:
-		case <-streamCtx.Done():
+		default:
+			// Never block scanner.Scan() on a saturated worker pool; fast-fail so SSE keepalives
+			// continue resetting the idle watchdog.
+			go func(r tunnel.Request) {
+				busyResp := tunnel.Response{
+					RequestID:   r.RequestID,
+					ClusterID:   rt.cfg.ClusterID,
+					StatusCode:  http.StatusServiceUnavailable,
+					Error:       "agent tunnel worker pool saturated; retry shortly",
+					CompletedAt: time.Now().UTC(),
+				}
+				postCtx, postCancel := context.WithTimeout(ctx, 3*time.Second)
+				defer postCancel()
+				_ = rt.postTunnelResponse(postCtx, r.RequestID, busyResp)
+			}(treq)
 			return
 		}
 		wg.Add(1)
@@ -182,7 +197,7 @@ func (rt *Runtime) runTunnelSession(ctx context.Context) (bool, error) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			reqCtx := ctx
+			reqCtx := streamCtx
 			var cancel context.CancelFunc
 			if !r.DeadlineUTC.IsZero() {
 				rem := time.Until(r.DeadlineUTC)
@@ -192,14 +207,17 @@ func (rt *Runtime) runTunnelSession(ctx context.Context) (bool, error) {
 				if rem > 30*time.Second {
 					rem = 30 * time.Second
 				}
-				reqCtx, cancel = context.WithTimeout(ctx, rem)
+				reqCtx, cancel = context.WithTimeout(streamCtx, rem)
 			} else {
-				reqCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				reqCtx, cancel = context.WithTimeout(streamCtx, 10*time.Second)
 			}
 			defer cancel()
 
 			tresp := rt.handleTunnelRequest(reqCtx, r)
-			postCtx, postCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if ctx.Err() != nil {
+				return
+			}
+			postCtx, postCancel := context.WithTimeout(ctx, 5*time.Second)
 			defer postCancel()
 			if err := rt.postTunnelResponse(postCtx, r.RequestID, tresp); err != nil && ctx.Err() == nil {
 				log.Printf("opencube-agent: failed posting tunnel response %s (%s): %v", r.RequestID, r.Op, err)
@@ -382,8 +400,8 @@ func (rt *Runtime) getKubeWithStatus(ctx context.Context, apiPath string, maxByt
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
-	if rt.cfg.KubeBearerTok != "" {
-		req.Header.Set("Authorization", "Bearer "+rt.cfg.KubeBearerTok)
+	if tok := rt.kubeBearerToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := rt.kubeClient.Do(req)
 	if err != nil {
@@ -1256,6 +1274,7 @@ func (rt *Runtime) k8sListCRDInstances(ctx context.Context, now time.Time, rawCR
 			continue
 		}
 		explorer.SanitizeWorkloadManifestDoc(doc)
+		sanitizeCRDManifestDoc(doc)
 		meta, _ := doc["metadata"].(map[string]any)
 		statusMap, _ := doc["status"].(map[string]any)
 		created := parseK8sTime(mapStr(meta, "creationTimestamp"))
@@ -1448,16 +1467,21 @@ func (rt *Runtime) handleTunnelPodExec(ctx context.Context, req tunnel.Request, 
 		}
 	}
 
-	sidecarPort := 0
-	if rawPort := strings.TrimSpace(req.Params["sidecar_port"]); rawPort != "" {
-		if p, err := strconv.Atoi(rawPort); err == nil && p > 0 && p <= 65535 {
-			sidecarPort = p
-		}
-	}
-
 	// MANDATORY AGENT-SIDE DEFENSE-IN-DEPTH: Re-evaluate command against shared Runtime-Allowlist
 	// BEFORE contacting Kubernetes API. Even a forged/compromised Hub frame cannot execute disallowed commands.
-	tokens, denyReason, allowed := explorer.EvaluatePodExecCommand(command, sidecarPort)
+	tokens, denyReason, allowed := explorer.EvaluatePodExecCommand(command, 0)
+	if !allowed {
+		trimmedCmd := strings.TrimSpace(command)
+		if (strings.HasPrefix(trimmedCmd, "curl ") || strings.HasPrefix(trimmedCmd, "wget ")) &&
+			(strings.Contains(trimmedCmd, "127.0.0.1:") || strings.Contains(trimmedCmd, "localhost:")) &&
+			strings.Contains(trimmedCmd, "/metrics") {
+			// Derive sidecar port locally from the pod's actual observer sidecar container spec in Kubernetes
+			// rather than trusting Hub-supplied req.Params["sidecar_port"].
+			if sidecarPort := rt.lookupPodSidecarPort(ctx, ns, pod); sidecarPort > 0 {
+				tokens, denyReason, allowed = explorer.EvaluatePodExecCommand(command, sidecarPort)
+			}
+		}
+	}
 	if !allowed {
 		denied := explorer.PodExecResponse{
 			ClusterID:       rt.cfg.ClusterID,
@@ -1532,19 +1556,135 @@ func (rt *Runtime) handleTunnelPodExec(ctx context.Context, req tunnel.Request, 
 	}
 }
 
+func (rt *Runtime) lookupPodSidecarPort(ctx context.Context, ns, pod string) int {
+	if strings.TrimSpace(rt.cfg.KubeAPIURL) == "" {
+		return 0
+	}
+	podMetaPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", url.PathEscape(ns), url.PathEscape(pod))
+	podBody, _, err := rt.getKubeWithStatus(ctx, podMetaPath, 1<<20)
+	if err != nil {
+		return 0
+	}
+	var podDoc struct {
+		Spec struct {
+			Containers []struct {
+				Name  string `json:"name"`
+				Ports []struct {
+					ContainerPort int `json:"containerPort"`
+				} `json:"ports"`
+			} `json:"containers"`
+		} `json:"spec"`
+	}
+	if json.Unmarshal(podBody, &podDoc) != nil {
+		return 0
+	}
+	for _, c := range podDoc.Spec.Containers {
+		if c.Name == sidecar.SidecarContainerName {
+			for _, p := range c.Ports {
+				if p.ContainerPort > 0 && p.ContainerPort <= 65535 {
+					return p.ContainerPort
+				}
+			}
+		}
+	}
+	return 0
+}
+
+var (
+	posixEnvLineRe   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	crdSecretValueRe = regexp.MustCompile(`(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|authorization\s*[:=]\s*(?:bearer|basic|token)\s+\S+|\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\b(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b)`)
+)
+
+func isSensitiveCRDFieldName(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	if lk == "data" || lk == "stringdata" || lk == "signature" || lk == "clientsecret" || lk == "client_secret" {
+		return true
+	}
+	return explorer.IsSensitiveEnv(k, "")
+}
+
+func sanitizeCRDManifestDoc(node any) {
+	switch t := node.(type) {
+	case map[string]any:
+		for k, v := range t {
+			if isSensitiveCRDFieldName(k) {
+				switch v.(type) {
+				case string:
+					t[k] = "[REDACTED]"
+				case map[string]any:
+					t[k] = map[string]any{"redacted": "[REDACTED]"}
+				case []any:
+					t[k] = []any{"[REDACTED]"}
+				default:
+					if v != nil {
+						t[k] = "[REDACTED]"
+					}
+				}
+				continue
+			}
+			if strVal, ok := v.(string); ok {
+				if crdSecretValueRe.MatchString(strVal) || explorer.IsSensitiveEnv("", strVal) {
+					t[k] = "[REDACTED]"
+					continue
+				}
+				// Scrub embedded KEY=VALUE or YAML secret lines inside multi-line strings (e.g. Helm values).
+				if strings.Contains(strVal, "\n") {
+					t[k] = scrubSensitiveEnvOutput(strVal)
+				}
+				continue
+			}
+			sanitizeCRDManifestDoc(v)
+		}
+	case []any:
+		for i, item := range t {
+			if strVal, ok := item.(string); ok {
+				if crdSecretValueRe.MatchString(strVal) || explorer.IsSensitiveEnv("", strVal) {
+					t[i] = "[REDACTED]"
+				}
+				continue
+			}
+			sanitizeCRDManifestDoc(item)
+		}
+	}
+}
+
 func scrubSensitiveEnvOutput(raw string) string {
 	if raw == "" {
 		return raw
 	}
 	lines := strings.Split(raw, "\n")
+	redactingMultiline := false
+	inPEM := false
 	for i, line := range lines {
-		if eqIdx := strings.IndexByte(line, '='); eqIdx > 0 {
+		upper := strings.ToUpper(line)
+		if strings.Contains(upper, "-----BEGIN ") && strings.Contains(upper, "PRIVATE KEY-----") {
+			inPEM = true
+			lines[i] = "[REDACTED]"
+			continue
+		}
+		if inPEM {
+			lines[i] = "[REDACTED]"
+			if strings.Contains(upper, "-----END ") && strings.Contains(upper, "PRIVATE KEY-----") {
+				inPEM = false
+			}
+			continue
+		}
+		if posixEnvLineRe.MatchString(line) {
+			redactingMultiline = false
+			eqIdx := strings.IndexByte(line, '=')
 			k := line[:eqIdx]
 			v := line[eqIdx+1:]
-			if explorer.IsSensitiveEnv(k, v) {
+			if explorer.IsSensitiveEnv(k, v) || crdSecretValueRe.MatchString(v) {
 				lines[i] = k + "=[REDACTED]"
+				redactingMultiline = true
 			}
-		} else if explorer.IsSensitiveEnv("", line) {
+			continue
+		}
+		if redactingMultiline {
+			lines[i] = "[REDACTED]"
+			continue
+		}
+		if explorer.IsSensitiveEnv("", line) || crdSecretValueRe.MatchString(line) {
 			lines[i] = "[REDACTED]"
 		}
 	}
@@ -1637,8 +1777,8 @@ func (rt *Runtime) k8sExecPod(ctx context.Context, ns, pod, container string, to
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", wsKey)
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Version: 13\r\n")
 	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Protocol: v5.channel.k8s.io, v4.channel.k8s.io\r\n")
-	if rt.cfg.KubeBearerTok != "" {
-		fmt.Fprintf(&reqBuf, "Authorization: Bearer %s\r\n", rt.cfg.KubeBearerTok)
+	if tok := rt.kubeBearerToken(); tok != "" {
+		fmt.Fprintf(&reqBuf, "Authorization: Bearer %s\r\n", tok)
 	}
 	fmt.Fprintf(&reqBuf, "\r\n")
 
@@ -1673,17 +1813,28 @@ func (rt *Runtime) k8sExecPod(ctx context.Context, ns, pod, container string, to
 		return "", "", 1, httpResp.StatusCode, fmt.Errorf("kube exec failed (HTTP %d): %s", httpResp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 
-	// Verify RFC 6455 Sec-WebSocket-Accept header.
+	// Verify RFC 6455 Sec-WebSocket-Accept header unconditionally.
 	h := sha1.New()
 	_, _ = h.Write([]byte(wsKey + wsRFC6455GUID))
 	expectedAccept := base64.StdEncoding.EncodeToString(h.Sum(nil))
-	if got := strings.TrimSpace(httpResp.Header.Get("Sec-WebSocket-Accept")); got != "" && got != expectedAccept {
-		return "", "", 1, http.StatusBadGateway, errors.New("invalid Sec-WebSocket-Accept from kube api")
+	if got := strings.TrimSpace(httpResp.Header.Get("Sec-WebSocket-Accept")); got != expectedAccept {
+		return "", "", 1, http.StatusBadGateway, errors.New("missing or invalid Sec-WebSocket-Accept from kube api")
 	}
 
 	var outBuf, errBuf, statusBuf bytes.Buffer
+	var activeChannel byte
+	routeData := func(ch byte, data []byte) {
+		switch ch {
+		case 1:
+			appendCapped(&outBuf, data, maxPodExecOutputBytes)
+		case 2:
+			appendCapped(&errBuf, data, maxPodExecOutputBytes)
+		case 3:
+			appendCapped(&statusBuf, data, 64<<10)
+		}
+	}
 	for {
-		opcode, payload, ferr := readWSFrame(br, maxPodExecOutputBytes)
+		fin, opcode, payload, ferr := readWSFrame(br, maxPodExecOutputBytes)
 		if ferr != nil {
 			if errors.Is(ferr, io.EOF) {
 				break
@@ -1699,19 +1850,24 @@ func (rt *Runtime) k8sExecPod(ctx context.Context, ns, pod, container string, to
 			goto done
 		case 0x9: // Ping -> send masked Pong
 			_ = writeWSMaskedFrame(conn, 0xA, payload)
-		case 0x1, 0x2, 0x0: // Text / Binary / Continuation
+		case 0x1, 0x2: // Text / Binary initial frame (first byte is K8s channel ID)
 			if len(payload) < 1 {
+				if fin {
+					activeChannel = 0
+				}
 				continue
 			}
-			ch := payload[0]
-			data := payload[1:]
-			switch ch {
-			case 1:
-				appendCapped(&outBuf, data, maxPodExecOutputBytes)
-			case 2:
-				appendCapped(&errBuf, data, maxPodExecOutputBytes)
-			case 3:
-				appendCapped(&statusBuf, data, 64<<10)
+			activeChannel = payload[0]
+			routeData(activeChannel, payload[1:])
+			if fin {
+				activeChannel = 0
+			}
+		case 0x0: // RFC 6455 Continuation frame (raw bytes for activeChannel, NO channel prefix)
+			if activeChannel != 0 && len(payload) > 0 {
+				routeData(activeChannel, payload)
+			}
+			if fin {
+				activeChannel = 0
 			}
 		}
 	}
@@ -1765,11 +1921,12 @@ func parseK8sExecExitCode(raw []byte) int {
 	return 0
 }
 
-func readWSFrame(r io.Reader, maxPayload int) (byte, []byte, error) {
+func readWSFrame(r io.Reader, maxPayload int) (bool, byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
+	fin := (hdr[0] & 0x80) != 0
 	opcode := hdr[0] & 0x0f
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7f)
@@ -1778,36 +1935,36 @@ func readWSFrame(r io.Reader, maxPayload int) (byte, []byte, error) {
 	case 126:
 		var ext [2]byte
 		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(ext[:]))
 	case 127:
 		var ext [8]byte
 		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
 	}
 	if length > uint64(maxPayload) {
-		return 0, nil, fmt.Errorf("websocket frame payload %d exceeds cap %d", length, maxPayload)
+		return false, 0, nil, fmt.Errorf("websocket frame payload %d exceeds cap %d", length, maxPayload)
 	}
 
 	var maskKey [4]byte
 	if masked {
 		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
 	if masked {
 		for i := range payload {
 			payload[i] ^= maskKey[i%4]
 		}
 	}
-	return opcode, payload, nil
+	return fin, opcode, payload, nil
 }
 
 func writeWSMaskedFrame(w io.Writer, opcode byte, payload []byte) error {

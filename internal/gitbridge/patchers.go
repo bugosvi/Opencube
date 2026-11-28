@@ -357,6 +357,7 @@ func PatchHelmValues(existingYAML string, mut PatchMutation) (string, string, in
 			for _, item := range existing {
 				if m, ok := item.(map[string]any); ok {
 					if name, _ := m["name"].(string); name == key {
+						delete(m, "valueFrom")
 						m["value"] = mut.EnvValue
 						updated = true
 						break
@@ -510,7 +511,7 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 
 	case "rightsize-memory":
 		curMi := 512
-		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name)
+		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name, mut.Namespace)
 		if existingPatch != nil {
 			if prevMem := extractMemoryFromPatchDoc(existingPatch, container); prevMem != "" {
 				if parsed, err := ParseMemoryMi(prevMem); err == nil {
@@ -524,29 +525,12 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 		}
 		newLim := fmt.Sprintf("%dMi", newLimMi)
 		newReq := fmt.Sprintf("%dMi", newReqMi)
-		patchDoc := map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       kind,
-			"metadata": map[string]any{
-				"name": name,
-			},
-			"spec": map[string]any{
-				"template": map[string]any{
-					"spec": map[string]any{
-						"containers": []any{
-							map[string]any{
-								"name": container,
-								"resources": map[string]any{
-									"requests": map[string]any{"memory": newReq},
-									"limits":   map[string]any{"memory": newLim},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-		if err := upsertKustomizeInlinePatch(doc, kind, name, patchDoc, patchIdx); err != nil {
+		patchDoc := initKustomizePatchBase(existingPatch, kind, name, mut.Namespace)
+		ctr := ensureKustomizePatchContainer(patchDoc, container)
+		res := ensureMap(ctr, "resources")
+		ensureMap(res, "requests")["memory"] = newReq
+		ensureMap(res, "limits")["memory"] = newLim
+		if err := upsertKustomizeInlinePatch(doc, kind, name, mut.Namespace, patchDoc, patchIdx); err != nil {
 			return "", "", 0, err
 		}
 		out, err := marshalStructuredYAML(doc)
@@ -561,35 +545,17 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 			bump = 20
 		}
 		oldDelay := 15
-		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name)
+		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name, mut.Namespace)
 		if existingPatch != nil {
 			if prev := extractProbeDelayFromPatchDoc(existingPatch, container); prev >= 0 {
 				oldDelay = prev
 			}
 		}
 		newDelay := oldDelay + bump
-		patchDoc := map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       kind,
-			"metadata": map[string]any{
-				"name": name,
-			},
-			"spec": map[string]any{
-				"template": map[string]any{
-					"spec": map[string]any{
-						"containers": []any{
-							map[string]any{
-								"name": container,
-								"livenessProbe": map[string]any{
-									"initialDelaySeconds": newDelay,
-								},
-							},
-						},
-					},
-				},
-			},
-		}
-		if err := upsertKustomizeInlinePatch(doc, kind, name, patchDoc, patchIdx); err != nil {
+		patchDoc := initKustomizePatchBase(existingPatch, kind, name, mut.Namespace)
+		ctr := ensureKustomizePatchContainer(patchDoc, container)
+		ensureMap(ctr, "livenessProbe")["initialDelaySeconds"] = newDelay
+		if err := upsertKustomizeInlinePatch(doc, kind, name, mut.Namespace, patchDoc, patchIdx); err != nil {
 			return "", "", 0, err
 		}
 		out, err := marshalStructuredYAML(doc)
@@ -603,32 +569,26 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 		if key == "" {
 			return "", "", 0, errors.New("set-env requires env_key")
 		}
-		_, patchIdx := findKustomizeInlinePatch(doc, kind, name)
-		patchDoc := map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       kind,
-			"metadata": map[string]any{
-				"name": name,
-			},
-			"spec": map[string]any{
-				"template": map[string]any{
-					"spec": map[string]any{
-						"containers": []any{
-							map[string]any{
-								"name": container,
-								"env": []any{
-									map[string]any{
-										"name":  key,
-										"value": mut.EnvValue,
-									},
-								},
-							},
-						},
-					},
-				},
-			},
+		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name, mut.Namespace)
+		patchDoc := initKustomizePatchBase(existingPatch, kind, name, mut.Namespace)
+		ctr := ensureKustomizePatchContainer(patchDoc, container)
+		rawEnv, _ := ctr["env"].([]any)
+		updated := false
+		for _, item := range rawEnv {
+			if em, ok := item.(map[string]any); ok {
+				if n, _ := em["name"].(string); n == key {
+					delete(em, "valueFrom")
+					em["value"] = mut.EnvValue
+					updated = true
+					break
+				}
+			}
 		}
-		if err := upsertKustomizeInlinePatch(doc, kind, name, patchDoc, patchIdx); err != nil {
+		if !updated {
+			rawEnv = append(rawEnv, map[string]any{"name": key, "value": mut.EnvValue})
+			ctr["env"] = rawEnv
+		}
+		if err := upsertKustomizeInlinePatch(doc, kind, name, mut.Namespace, patchDoc, patchIdx); err != nil {
 			return "", "", 0, err
 		}
 		out, err := marshalStructuredYAML(doc)
@@ -642,24 +602,14 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 		if key == "" {
 			return "", "", 0, errors.New("annotate-pod-template requires annotation_key")
 		}
-		_, patchIdx := findKustomizeInlinePatch(doc, kind, name)
-		patchDoc := map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       kind,
-			"metadata": map[string]any{
-				"name": name,
-			},
-			"spec": map[string]any{
-				"template": map[string]any{
-					"metadata": map[string]any{
-						"annotations": map[string]any{
-							key: mut.AnnotationValue,
-						},
-					},
-				},
-			},
-		}
-		if err := upsertKustomizeInlinePatch(doc, kind, name, patchDoc, patchIdx); err != nil {
+		existingPatch, patchIdx := findKustomizeInlinePatch(doc, kind, name, mut.Namespace)
+		patchDoc := initKustomizePatchBase(existingPatch, kind, name, mut.Namespace)
+		spec := ensureMap(patchDoc, "spec")
+		tmpl := ensureMap(spec, "template")
+		meta := ensureMap(tmpl, "metadata")
+		anns := ensureMap(meta, "annotations")
+		anns[key] = mut.AnnotationValue
+		if err := upsertKustomizeInlinePatch(doc, kind, name, mut.Namespace, patchDoc, patchIdx); err != nil {
 			return "", "", 0, err
 		}
 		out, err := marshalStructuredYAML(doc)
@@ -673,7 +623,49 @@ func PatchKustomizeOverlay(existingYAML string, mut PatchMutation) (string, stri
 	}
 }
 
-func findKustomizeInlinePatch(doc map[string]any, kind, name string) (map[string]any, int) {
+func initKustomizePatchBase(existing map[string]any, kind, name, namespace string) map[string]any {
+	patchDoc := existing
+	if patchDoc == nil {
+		patchDoc = map[string]any{}
+	}
+	if _, ok := patchDoc["apiVersion"]; !ok {
+		patchDoc["apiVersion"] = "apps/v1"
+	}
+	if _, ok := patchDoc["kind"]; !ok {
+		patchDoc["kind"] = kind
+	}
+	meta := ensureMap(patchDoc, "metadata")
+	if _, ok := meta["name"]; !ok {
+		meta["name"] = name
+	}
+	if ns := strings.TrimSpace(namespace); ns != "" {
+		if _, ok := meta["namespace"]; !ok {
+			meta["namespace"] = ns
+		}
+	}
+	return patchDoc
+}
+
+func ensureKustomizePatchContainer(patchDoc map[string]any, container string) map[string]any {
+	spec := ensureMap(patchDoc, "spec")
+	tmpl := ensureMap(spec, "template")
+	pSpec := ensureMap(tmpl, "spec")
+	rawCtrs, _ := pSpec["containers"].([]any)
+	for _, item := range rawCtrs {
+		if cm, ok := item.(map[string]any); ok {
+			if n, _ := cm["name"].(string); n == container {
+				return cm
+			}
+		}
+	}
+	cm := map[string]any{"name": container}
+	rawCtrs = append(rawCtrs, cm)
+	pSpec["containers"] = rawCtrs
+	return cm
+}
+
+func findKustomizeInlinePatch(doc map[string]any, kind, name, namespace string) (map[string]any, int) {
+	ns := strings.TrimSpace(namespace)
 	rawPatches, _ := doc["patches"].([]any)
 	for i, item := range rawPatches {
 		m, ok := item.(map[string]any)
@@ -686,35 +678,55 @@ func findKustomizeInlinePatch(doc map[string]any, kind, name string) (map[string
 		}
 		tKind, _ := tgt["kind"].(string)
 		tName, _ := tgt["name"].(string)
-		if strings.EqualFold(tKind, kind) && tName == name {
-			if ps, ok := m["patch"].(string); ok {
-				var parsed map[string]any
-				if yaml.Unmarshal([]byte(ps), &parsed) == nil && parsed != nil {
-					return parsed, i
-				}
+		tNS, _ := tgt["namespace"].(string)
+		if !strings.EqualFold(tKind, kind) || tName != name {
+			continue
+		}
+		if ns != "" && strings.TrimSpace(tNS) != "" && strings.TrimSpace(tNS) != ns {
+			continue
+		}
+		if ps, ok := m["patch"].(string); ok {
+			var parsed map[string]any
+			if yaml.Unmarshal([]byte(ps), &parsed) == nil && parsed != nil {
+				return parsed, i
 			}
 		}
 	}
 	return nil, -1
 }
 
-func upsertKustomizeInlinePatch(doc map[string]any, kind, name string, patchDoc map[string]any, existingIdx int) error {
+func upsertKustomizeInlinePatch(doc map[string]any, kind, name, namespace string, patchDoc map[string]any, existingIdx int) error {
 	patchYAML, err := marshalStructuredYAML(patchDoc)
 	if err != nil {
 		return err
 	}
-	entry := map[string]any{
-		"target": map[string]any{
-			"kind": kind,
-			"name": name,
-		},
-		"patch": patchYAML,
+	target := map[string]any{
+		"kind": kind,
+		"name": name,
+	}
+	if ns := strings.TrimSpace(namespace); ns != "" {
+		target["namespace"] = ns
 	}
 	rawPatches, _ := doc["patches"].([]any)
 	if existingIdx >= 0 && existingIdx < len(rawPatches) {
-		rawPatches[existingIdx] = entry
+		if existingEntry, ok := rawPatches[existingIdx].(map[string]any); ok {
+			if existingTgt, ok := existingEntry["target"].(map[string]any); ok {
+				for k, v := range existingTgt {
+					if _, exists := target[k]; !exists {
+						target[k] = v
+					}
+				}
+			}
+		}
+		rawPatches[existingIdx] = map[string]any{
+			"target": target,
+			"patch":  patchYAML,
+		}
 	} else {
-		rawPatches = append(rawPatches, entry)
+		rawPatches = append(rawPatches, map[string]any{
+			"target": target,
+			"patch":  patchYAML,
+		})
 	}
 	doc["patches"] = rawPatches
 	return nil
@@ -920,6 +932,17 @@ func validateHelmValuesDoc(doc map[string]any) error {
 			}
 		}
 	}
+	for k, v := range doc {
+		switch k {
+		case "resources", "livenessProbe", "readinessProbe", "startupProbe", "env", "annotations", "podAnnotations", "labels", "podLabels":
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok && sub != nil {
+			if err := validateHelmValuesDoc(sub); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -1020,10 +1043,34 @@ func validateProbeFields(probeKey string, probe map[string]any) error {
 }
 
 var forbiddenBoolKeys = map[string]bool{
-	"privileged":  true,
-	"hostpid":     true,
-	"hostnetwork": true,
-	"hostipc":     true,
+	"privileged":               true,
+	"allowprivilegeescalation": true,
+	"hostpid":                  true,
+	"hostnetwork":              true,
+	"hostipc":                  true,
+}
+
+var forbiddenCapabilities = map[string]bool{
+	"ALL":          true,
+	"SYS_ADMIN":    true,
+	"SYS_PTRACE":   true,
+	"SYS_MODULE":   true,
+	"NET_ADMIN":    true,
+	"DAC_OVERRIDE": true,
+}
+
+func isForbiddenHostPath(p string) bool {
+	clean := path.Clean(strings.TrimSpace(p))
+	lower := strings.ToLower(clean)
+	if clean == "/" || clean == "/etc" || clean == "/root" || clean == "/proc" || clean == "/sys" || clean == "/var/run" || clean == "/run" {
+		return true
+	}
+	for _, sub := range []string{"docker.sock", "containerd.sock", "crio.sock", "kubelet", "/etc/kubernetes", "/var/lib/kubelet"} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkForbiddenEscalations(node any, prefix string) error {
@@ -1042,8 +1089,19 @@ func checkForbiddenEscalations(node any, prefix string) error {
 			}
 			if lowerKey == "hostpath" {
 				if hp, ok := v.(map[string]any); ok {
-					if pStr, _ := hp["path"].(string); strings.Contains(strings.ToLower(pStr), "docker.sock") {
+					if pStr, _ := hp["path"].(string); isForbiddenHostPath(pStr) {
 						return fmt.Errorf("forbidden hostPath mount %q at %s", pStr, fieldPath)
+					}
+				}
+			}
+			if lowerKey == "capabilities" {
+				if caps, ok := v.(map[string]any); ok {
+					if added, ok := caps["add"].([]any); ok {
+						for _, item := range added {
+							if cs, ok := item.(string); ok && forbiddenCapabilities[strings.ToUpper(strings.TrimSpace(cs))] {
+								return fmt.Errorf("forbidden capability %q at %s.add", cs, fieldPath)
+							}
+						}
 					}
 				}
 			}

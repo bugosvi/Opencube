@@ -117,6 +117,8 @@ func canonicalLabels(kv ...string) ([]labelPair, string) {
 	return pairs, b.String()
 }
 
+const maxSeriesPerFamily = 4096
+
 func (r *Registry) IncCounter(name string, delta float64, labelKV ...string) {
 	if r == nil || delta < 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
 		return
@@ -130,6 +132,9 @@ func (r *Registry) IncCounter(name string, delta float64, labelKV ...string) {
 	}
 	s, exists := fam.samples[key]
 	if !exists {
+		if len(fam.samples) >= maxSeriesPerFamily {
+			return
+		}
 		s = &sample{labels: pairs}
 		fam.samples[key] = s
 	}
@@ -149,6 +154,9 @@ func (r *Registry) SetGauge(name string, val float64, labelKV ...string) {
 	}
 	s, exists := fam.samples[key]
 	if !exists {
+		if len(fam.samples) >= maxSeriesPerFamily {
+			return
+		}
 		s = &sample{labels: pairs}
 		fam.samples[key] = s
 	}
@@ -168,6 +176,9 @@ func (r *Registry) ObserveHistogram(name string, val float64, labelKV ...string)
 	}
 	hs, exists := fam.histograms[key]
 	if !exists {
+		if len(fam.histograms) >= maxSeriesPerFamily {
+			return
+		}
 		hs = &histogramSample{
 			labels:  pairs,
 			buckets: fam.buckets,
@@ -406,8 +417,8 @@ func (w *statusCapturingWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// NormalizeRoute collapses dynamic path segments (cluster IDs, proposal IDs, pods, namespaces, CRDs)
-// into bounded route templates so Prometheus label cardinality never explodes.
+// NormalizeRoute collapses all paths into a strictly bounded set of route templates so
+// unauthenticated callers cannot trigger Prometheus cardinality explosion / OOM.
 func NormalizeRoute(pattern, rawPath string) string {
 	if p := strings.TrimSpace(pattern); p != "" {
 		if idx := strings.IndexByte(p, ' '); idx >= 0 && idx+1 < len(p) {
@@ -415,70 +426,182 @@ func NormalizeRoute(pattern, rawPath string) string {
 		}
 		return p
 	}
-	if rawPath == "/metrics" || rawPath == "/" || !strings.HasPrefix(rawPath, "/api/") {
-		if strings.HasPrefix(rawPath, "/assets/") {
-			return "/assets/*"
-		}
+	switch rawPath {
+	case "/", "/metrics", "/healthz", "/readyz", "/favicon.ico", "/manifest.json":
 		return rawPath
 	}
-	parts := strings.Split(rawPath, "/")
-	// Example: ["", "api", "v1", "clusters", "<id>", "explorer", "pods", "<ns>", "<pod>", "logs"]
-	if len(parts) >= 5 && parts[1] == "api" && parts[2] == "v1" {
-		switch parts[3] {
-		case "clusters":
-			if parts[4] != "provision" {
-				parts[4] = ":id"
+	if strings.HasPrefix(rawPath, "/assets/") {
+		return "/assets/*"
+	}
+	if !strings.HasPrefix(rawPath, "/api/") {
+		return "/unmatched"
+	}
+
+	parts := strings.Split(strings.TrimSuffix(rawPath, "/"), "/")
+	// Expected: ["", "api", "v1", <resource>, ...]
+	if len(parts) < 4 || parts[1] != "api" || parts[2] != "v1" {
+		return "/api/unmatched"
+	}
+
+	switch parts[3] {
+	case "health", "healthz", "info", "version", "overview", "audit", "signals", "events":
+		if len(parts) == 4 {
+			return "/api/v1/" + parts[3]
+		}
+		if parts[3] == "audit" && len(parts) == 5 && parts[4] == "verify" {
+			return "/api/v1/audit/verify"
+		}
+		return "/api/unmatched"
+
+	case "auth":
+		if len(parts) == 5 {
+			switch parts[4] {
+			case "dev-token", "me", "status":
+				return "/api/v1/auth/" + parts[4]
 			}
-			// /api/v1/clusters/:id/explorer/pods/:ns/:pod/...
-			if len(parts) >= 9 && parts[5] == "explorer" && parts[6] == "pods" {
-				parts[7] = ":namespace"
-				parts[8] = ":pod"
+		}
+		if len(parts) == 6 && parts[4] == "oidc" {
+			switch parts[5] {
+			case "config", "login", "callback", "exchange":
+				return "/api/v1/auth/oidc/" + parts[5]
 			}
-			// /api/v1/clusters/:id/explorer/crds/:crd_name/instances
-			if len(parts) >= 8 && parts[5] == "explorer" && parts[6] == "crds" {
-				parts[7] = ":crd"
+		}
+		return "/api/unmatched"
+
+	case "stream":
+		if len(parts) == 5 && parts[4] == "events" {
+			return "/api/v1/stream/events"
+		}
+		return "/api/unmatched"
+
+	case "notifications":
+		if len(parts) == 5 && (parts[4] == "config" || parts[4] == "test") {
+			return "/api/v1/notifications/" + parts[4]
+		}
+		return "/api/unmatched"
+
+	case "clusters":
+		if len(parts) == 4 {
+			return "/api/v1/clusters"
+		}
+		if len(parts) == 5 {
+			if parts[4] == "provision" {
+				return "/api/v1/clusters/provision"
 			}
-		case "proposals":
-			if parts[4] != "cross-cluster" {
-				parts[4] = ":id"
+			return "/api/v1/clusters/:id"
+		}
+		if len(parts) == 6 {
+			switch parts[5] {
+			case "agent-config", "agent-token", "argo-sync", "signals", "sync", "tunnel":
+				return "/api/v1/clusters/:id/" + parts[5]
 			}
-		case "incidents", "policies", "runbooks", "sidecars", "tenants", "argo-bindings":
-			if parts[4] != "webhook" && parts[4] != "observations" {
-				parts[4] = ":id"
-			}
-		case "agents":
-			if parts[4] != "heartbeat" && parts[4] != "tunnel" {
-				parts[4] = ":id"
-				if len(parts) >= 8 && parts[5] == "tunnel" && parts[6] == "responses" {
-					parts[7] = ":req_id"
+		}
+		if len(parts) >= 7 && parts[5] == "explorer" {
+			switch parts[6] {
+			case "nodes", "namespaces", "workloads", "crds", "events", "summary", "topology":
+				if len(parts) == 7 {
+					return "/api/v1/clusters/:id/explorer/" + parts[6]
+				}
+				if parts[6] == "crds" && len(parts) == 9 && parts[8] == "instances" {
+					return "/api/v1/clusters/:id/explorer/crds/:crd/instances"
+				}
+			case "pods":
+				if len(parts) == 7 {
+					return "/api/v1/clusters/:id/explorer/pods"
+				}
+				if len(parts) == 10 && (parts[9] == "logs" || parts[9] == "exec" || parts[9] == "describe") {
+					return "/api/v1/clusters/:id/explorer/pods/:namespace/:pod/" + parts[9]
+				}
+				if len(parts) == 11 && parts[9] == "logs" && parts[10] == "stream" {
+					return "/api/v1/clusters/:id/explorer/pods/:namespace/:pod/logs/stream"
 				}
 			}
 		}
-	}
-	for i := 3; i < len(parts); i++ {
-		seg := parts[i]
-		if seg == "" || strings.HasPrefix(seg, ":") {
-			continue
+		return "/api/unmatched"
+
+	case "proposals":
+		if len(parts) == 4 {
+			return "/api/v1/proposals"
 		}
-		if looksDynamicSegment(seg) {
-			parts[i] = ":id"
+		if len(parts) == 5 {
+			if parts[4] == "cross-cluster" {
+				return "/api/v1/proposals/cross-cluster"
+			}
+			return "/api/v1/proposals/:id"
 		}
+		if len(parts) == 6 {
+			switch parts[5] {
+			case "approve", "reject", "sync", "verify", "rollback":
+				return "/api/v1/proposals/:id/" + parts[5]
+			}
+		}
+		return "/api/unmatched"
+
+	case "incidents":
+		if len(parts) == 4 {
+			return "/api/v1/incidents"
+		}
+		if len(parts) == 5 {
+			if parts[4] == "webhook" {
+				return "/api/v1/incidents/webhook"
+			}
+			return "/api/v1/incidents/:id"
+		}
+		if len(parts) == 6 && (parts[5] == "investigate" || parts[5] == "resolve") {
+			return "/api/v1/incidents/:id/" + parts[5]
+		}
+		return "/api/unmatched"
+
+	case "policies", "runbooks", "tenants", "argo-bindings":
+		if len(parts) == 4 {
+			return "/api/v1/" + parts[3]
+		}
+		if len(parts) == 5 {
+			return "/api/v1/" + parts[3] + "/:id"
+		}
+		if parts[3] == "runbooks" && len(parts) == 6 && parts[5] == "apply" {
+			return "/api/v1/runbooks/:id/apply"
+		}
+		return "/api/unmatched"
+
+	case "sidecars":
+		if len(parts) == 4 {
+			return "/api/v1/sidecars"
+		}
+		if len(parts) == 5 {
+			if parts[4] == "observations" {
+				return "/api/v1/sidecars/observations"
+			}
+			return "/api/v1/sidecars/:id"
+		}
+		if len(parts) == 6 && (parts[5] == "manifest" || parts[5] == "install-pr") {
+			return "/api/v1/sidecars/:id/" + parts[5]
+		}
+		return "/api/unmatched"
+
+	case "agents":
+		if len(parts) == 5 && (parts[4] == "heartbeat" || parts[4] == "tunnel") {
+			return "/api/v1/agents/" + parts[4]
+		}
+		if len(parts) == 6 && parts[5] == "tunnel" {
+			return "/api/v1/agents/:id/tunnel"
+		}
+		if len(parts) == 8 && parts[5] == "tunnel" && parts[6] == "responses" {
+			return "/api/v1/agents/:id/tunnel/responses/:req_id"
+		}
+		return "/api/unmatched"
 	}
-	return strings.Join(parts, "/")
+
+	return "/api/unmatched"
 }
 
-func looksDynamicSegment(seg string) bool {
-	prefixes := []string{"cls-", "prp-", "inc-", "pol-", "sig-", "aud-", "sc-", "rb-", "ten-", "git-", "argo-"}
-	for _, p := range prefixes {
-		if strings.HasPrefix(seg, p) {
-			return true
-		}
+func normalizeHTTPMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
 	}
-	// UUID-like segment
-	if len(seg) == 36 && strings.Count(seg, "-") == 4 {
-		return true
-	}
-	return false
 }
 
 // HTTPMiddleware instruments HTTP request count and duration using bounded normalized routes.
@@ -491,12 +614,13 @@ func (r *Registry) HTTPMiddleware(next http.Handler) http.Handler {
 		sw := &statusCapturingWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(sw, req)
 
+		method := normalizeHTTPMethod(req.Method)
 		route := NormalizeRoute("", req.URL.Path)
 		statusStr := strconv.Itoa(sw.status)
-		r.IncCounter("opencube_http_requests_total", 1, "method", req.Method, "route", route, "status", statusStr)
+		r.IncCounter("opencube_http_requests_total", 1, "method", method, "route", route, "status", statusStr)
 		// Skip duration histogram for long-lived SSE endpoints so they don't skew latency buckets.
 		if !strings.HasSuffix(route, "/stream") && !strings.HasSuffix(route, "/tunnel") && route != "/api/v1/stream/events" {
-			r.ObserveHistogram("opencube_http_request_duration_seconds", time.Since(start).Seconds(), "method", req.Method, "route", route)
+			r.ObserveHistogram("opencube_http_request_duration_seconds", time.Since(start).Seconds(), "method", method, "route", route)
 		}
 	})
 }

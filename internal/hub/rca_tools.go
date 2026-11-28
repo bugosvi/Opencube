@@ -17,7 +17,13 @@ import (
 
 const maxRCAToolResultBytes = 4096
 
-var sensitiveLineRe = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|authorization|bearer|private[_-]?key|credential|database_url)\s*[:=]\s*)([^\s"',;}\]]+)`)
+var (
+	authSchemeTokenRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"',;}\]]+)`)
+	bearerTokenRe     = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	credURIRe         = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)`)
+	secretPrefixRe    = regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`)
+	sensitiveLineRe   = regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|database_url|aws_secret_access_key)\s*[:=]\s*)([^\s"',;}\]]+)`)
+)
 
 type hubRCAToolExecutor struct {
 	srv *Server
@@ -83,6 +89,7 @@ func (e *hubRCAToolExecutor) execGetPodLogs(ctx context.Context, rawArgs json.Ra
 		Namespace string `json:"namespace"`
 		Pod       string `json:"pod"`
 		Container string `json:"container"`
+		TailLines int    `json:"tail_lines"`
 		Tail      int    `json:"tail"`
 	}
 	if len(rawArgs) > 0 {
@@ -105,7 +112,10 @@ func (e *hubRCAToolExecutor) execGetPodLogs(ctx context.Context, rawArgs json.Ra
 	if err := domain.ValidateDNS1123Subdomain(pod); err != nil {
 		return "", fmt.Errorf("invalid pod name: %w", err)
 	}
-	tail := args.Tail
+	tail := args.TailLines
+	if tail <= 0 {
+		tail = args.Tail
+	}
 	if tail <= 0 {
 		tail = 40
 	}
@@ -124,6 +134,25 @@ func (e *hubRCAToolExecutor) execGetPodLogs(ctx context.Context, rawArgs json.Ra
 		if liveOK && len(liveLogs.Lines) > 0 {
 			return formatPodLogLines(liveLogs.Lines), nil
 		}
+		// If the LLM passed a Deployment/workload name instead of a concrete pod name, resolve
+		// the live pod via OpListWorkloads before falling back to GitOps projection.
+		var liveWorkloads explorer.WorkloadsView
+		if wlOK, _, _ := e.srv.callTunnelJSON(ctx, e.cls.ID, tunnel.OpListWorkloads, map[string]string{"namespace": ns}, &liveWorkloads); wlOK {
+			for _, p := range liveWorkloads.Pods {
+				if p.Namespace == ns && (p.WorkloadName == pod || strings.HasPrefix(p.Name, pod+"-")) && p.Name != pod {
+					var resolvedLogs explorer.PodLogsResponse
+					if rOK, _, _ := e.srv.callTunnelJSON(ctx, e.cls.ID, tunnel.OpPodLogs, map[string]string{
+						"namespace": ns,
+						"pod":       p.Name,
+						"container": strings.TrimSpace(args.Container),
+						"tail":      fmt.Sprintf("%d", tail),
+					}, &resolvedLogs); rOK && len(resolvedLogs.Lines) > 0 {
+						return formatPodLogLines(resolvedLogs.Lines), nil
+					}
+					break
+				}
+			}
+		}
 	}
 
 	data, err := e.srv.assembleClusterExplorerData(ctx, e.cls, true)
@@ -140,10 +169,11 @@ func (e *hubRCAToolExecutor) execGetPodLogs(ctx context.Context, rawArgs json.Ra
 		}
 	}
 	res, err := explorer.BuildPodLogs(data, explorer.PodLogOptions{
-		Namespace: ns,
-		Pod:       resolvedPod,
-		Container: strings.TrimSpace(args.Container),
-		Tail:      tail,
+		Namespace:  ns,
+		Pod:        resolvedPod,
+		Container:  strings.TrimSpace(args.Container),
+		Tail:       tail,
+		TailWasSet: true,
 	})
 	if err != nil {
 		return "", err
@@ -271,6 +301,7 @@ func (e *hubRCAToolExecutor) execGetClusterEvents(ctx context.Context, rawArgs j
 	var args struct {
 		Namespace    string `json:"namespace"`
 		ResourceName string `json:"resource_name"`
+		Limit        int    `json:"limit"`
 	}
 	if len(rawArgs) > 0 {
 		_ = json.Unmarshal(rawArgs, &args)
@@ -282,6 +313,10 @@ func (e *hubRCAToolExecutor) execGetClusterEvents(ctx context.Context, rawArgs j
 		}
 	}
 	resFilter := strings.TrimSpace(args.ResourceName)
+	limit := args.Limit
+	if limit <= 0 || limit > 25 {
+		limit = 25
+	}
 
 	var evts []explorer.ClusterEvent
 	if e.srv.tunnel != nil && e.srv.tunnel.IsConnected(e.cls.ID) {
@@ -307,7 +342,7 @@ func (e *hubRCAToolExecutor) execGetClusterEvents(ctx context.Context, rawArgs j
 			continue
 		}
 		filtered = append(filtered, ev)
-		if len(filtered) >= 25 {
+		if len(filtered) >= limit {
 			break
 		}
 	}
@@ -361,5 +396,30 @@ func redactGenericSecretKeys(m map[string]any) {
 }
 
 func scrubSensitiveText(s string) string {
-	return sensitiveLineRe.ReplaceAllString(s, "${1}[REDACTED]")
+	lines := strings.Split(s, "\n")
+	inPEM := false
+	for i, line := range lines {
+		upper := strings.ToUpper(line)
+		if strings.Contains(upper, "-----BEGIN ") && strings.Contains(upper, "PRIVATE KEY-----") {
+			inPEM = true
+			lines[i] = "[REDACTED-PRIVATE-KEY]"
+			continue
+		}
+		if inPEM {
+			lines[i] = "[REDACTED-PRIVATE-KEY]"
+			if strings.Contains(upper, "-----END ") && strings.Contains(upper, "PRIVATE KEY-----") {
+				inPEM = false
+			}
+			continue
+		}
+		// Order matters: scrub Authorization: Bearer/Basic/Token <secret> and Bearer <token>
+		// BEFORE the generic key=value pattern so the token value itself is redacted.
+		line = authSchemeTokenRe.ReplaceAllString(line, "${1}[REDACTED]")
+		line = bearerTokenRe.ReplaceAllString(line, "${1}[REDACTED]")
+		line = credURIRe.ReplaceAllString(line, "${1}[REDACTED]${3}")
+		line = secretPrefixRe.ReplaceAllString(line, "[REDACTED]")
+		line = sensitiveLineRe.ReplaceAllString(line, "${1}[REDACTED]")
+		lines[i] = line
+	}
+	return strings.Join(lines, "\n")
 }

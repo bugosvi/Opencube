@@ -99,8 +99,8 @@ func TestAgentTLSDefaultsAndRetryUnseenOnPostFailure(t *testing.T) {
 	if signalCalls.Load() != 2 {
 		t.Fatalf("expected deduplication on cycle 3 (total 2 calls), got %d", signalCalls.Load())
 	}
-	if rtDefault.cfg.Version != "v0.3.0" {
-		t.Fatalf("expected default agent version v0.3.0, got %q", rtDefault.cfg.Version)
+	if rtDefault.cfg.Version != "v0.4.0" {
+		t.Fatalf("expected default agent version v0.4.0, got %q", rtDefault.cfg.Version)
 	}
 }
 
