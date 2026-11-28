@@ -1,10 +1,12 @@
 import React from 'react';
 import { ChevronRight, FileKey2, LogOut, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
-import { Cluster, NAV_LABELS, NavSection, Principal } from '../api';
+import { Cluster, NAV_LABELS, NavSection, Principal, TunnelStatus } from '../api';
+import { DataSourceBadge } from './Badge';
 
 interface TopBarProps {
   nav: NavSection;
   activeCluster: Cluster | null;
+  tunnelStatus?: TunnelStatus | null;
   principal: Principal | null;
   canMutate: boolean;
   hasClusters: boolean;
@@ -18,6 +20,7 @@ interface TopBarProps {
 export function TopBar({
   nav,
   activeCluster,
+  tunnelStatus,
   principal,
   canMutate,
   hasClusters,
@@ -39,6 +42,15 @@ export function TopBar({
         {activeCluster && (
           <span className="hidden sm:inline-block px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-[#162032] border border-[#1f2d42] text-sky-300">
             {activeCluster.distribution} · {activeCluster.environment}
+          </span>
+        )}
+        {activeCluster && (
+          <span className="hidden lg:inline-flex">
+            <DataSourceBadge
+              compact
+              connected={tunnelStatus?.connected}
+              dataSource={tunnelStatus?.data_source}
+            />
           </span>
         )}
         <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />

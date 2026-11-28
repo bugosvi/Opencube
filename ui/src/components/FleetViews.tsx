@@ -342,7 +342,7 @@ export function FleetViews({
     <div className="space-y-6">
       <div>
         <h2 className="text-sm font-semibold text-white">
-          Providers &amp; Ecosystem Registry ({providerCatalog?.hub_version || 'v0.3.0'})
+          Providers &amp; Ecosystem Registry ({providerCatalog?.hub_version || 'v0.4.0'})
         </h2>
         <p className="text-xs text-slate-400">
           Pluggable BYO signal, Git, Cluster API, Rancher inventory, OIDC/SPIFFE identity, and Hub-scoped LLM adapters.
