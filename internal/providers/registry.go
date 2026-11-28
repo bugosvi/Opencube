@@ -61,7 +61,7 @@ type Registry struct {
 
 func NewRegistry(cfg Config) *Registry {
 	if strings.TrimSpace(cfg.HubVersion) == "" {
-		cfg.HubVersion = "v0.3.0"
+		cfg.HubVersion = "v0.4.0"
 	}
 	return &Registry{cfg: cfg}
 }

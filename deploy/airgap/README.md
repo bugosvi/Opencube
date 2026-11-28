@@ -1,6 +1,6 @@
-# OpenCube V3 Hardened Air-Gap Deployment Pack
+# OpenCube V4 Hardened Air-Gap Deployment Pack
 
-This directory contains offline-ready manifests and security controls for deploying **OpenCube Hub v0.3.0** and **OpenCube Cluster Agents** inside disconnected, air-gapped, or sovereign environments with **zero public internet egress**.
+This directory contains offline-ready manifests and security controls for deploying **OpenCube Hub v0.4.0** and **OpenCube Cluster Agents** inside disconnected, air-gapped, or sovereign environments with **zero public internet egress**.
 
 ## Architectural Guarantees in Air-Gap Mode
 
@@ -8,7 +8,7 @@ This directory contains offline-ready manifests and security controls for deploy
    - The deterministic RCA & GitOps remediation engine operates 100% offline with zero LLM API calls required.
    - Optional LLM enrichment connects exclusively to an internal OpenAI-compatible server (e.g., self-hosted vLLM or Ollama) using Hub-only credentials and mandatory PII/secret redaction.
 2. **GitOps-Only Change Boundary Preserved:**
-   - Cluster agents hold strictly read-only Kubernetes RBAC (`get`, `list`, `watch`).
+   - Cluster agents hold strictly read-only Kubernetes RBAC (`get`, `list`, `watch`, zero `secrets` access).
    - All workload, CAPI, and sidecar changes flow through internal Git repositories (`local` bare Git, self-hosted GitLab, or GitHub Enterprise Server) and are reconciled exclusively by Argo CD.
 3. **Zero Static Agent Secrets via SPIFFE/SPIRE:**
    - Cluster agents authenticate using short-lived JWT-SVIDs matching:
@@ -30,11 +30,11 @@ This directory contains offline-ready manifests and security controls for deploy
 On a bastion with dual access (or via offline tar transfer), mirror every image in `images-manifest.yaml`:
 
 ```bash
-skopeo copy --all docker://ghcr.io/bugosvi/opencube-hub:v0.3.0 \
-  docker://registry.airgap.internal/opencube/opencube-hub:v0.3.0
+skopeo copy --all docker://ghcr.io/bugosvi/opencube-hub:v0.4.0 \
+  docker://registry.airgap.internal/opencube/opencube-hub:v0.4.0
 
-skopeo copy --all docker://ghcr.io/bugosvi/opencube-agent:v0.3.0 \
-  docker://registry.airgap.internal/opencube/opencube-agent:v0.3.0
+skopeo copy --all docker://ghcr.io/bugosvi/opencube-agent:v0.4.0 \
+  docker://registry.airgap.internal/opencube/opencube-agent:v0.4.0
 ```
 
 ### 2. Apply OpenCube CRDs & Air-Gap Hub
