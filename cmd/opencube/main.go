@@ -47,6 +47,7 @@ func main() {
 		newRancherCmd(),
 		newTenantCmd(),
 		newPolicyCmd(),
+		newRunbookCmd(),
 		newAgentCmd(),
 		newSidecarCmd(),
 		newSignalCmd(),
@@ -1213,8 +1214,191 @@ func newProposalCmd() *cobra.Command {
 	crossClusterCmd.Flags().StringVar(&ccMessage, "message", "", "Optional rationale message")
 	_ = crossClusterCmd.MarkFlagRequired("resource")
 
-	propCmd.AddCommand(listCmd, showCmd, approveCmd, rejectCmd, crossClusterCmd)
+	var verifyRegress bool
+	var verifyReason string
+	verifyCmd := &cobra.Command{
+		Use:   "verify <proposal-id>",
+		Short: "Verify post-merge soak health for a proposal (or mark regressed to trigger git revert)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var p domain.Proposal
+			if err := apiCall(http.MethodPost, "/api/v1/proposals/"+url.PathEscape(args[0])+"/verify", map[string]any{
+				"regress": verifyRegress,
+				"reason":  verifyReason,
+			}, &p); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(p)
+			}
+			if p.Status == domain.ProposalStatusRolledBack {
+				fmt.Printf("Proposal %s marked regressed and rolled back -> commit=%s reason=%s\n", p.ID, p.RollbackCommitSHA, p.RollbackReason)
+			} else {
+				fmt.Printf("Verified proposal %s -> status=%s verified_by=%s\n", p.ID, p.Status, p.VerifiedBy)
+			}
+			return nil
+		},
+	}
+	verifyCmd.Flags().BoolVar(&verifyRegress, "regress", false, "Mark proposal as regressed and trigger immediate git revert rollback")
+	verifyCmd.Flags().StringVar(&verifyReason, "reason", "", "Optional rollback reason when --regress is set")
+
+	var rollbackReason string
+	rollbackCmd := &cobra.Command{
+		Use:   "rollback <proposal-id>",
+		Short: "Roll back a merged proposal via git revert",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var p domain.Proposal
+			if err := apiCall(http.MethodPost, "/api/v1/proposals/"+url.PathEscape(args[0])+"/rollback", map[string]any{
+				"reason": rollbackReason,
+			}, &p); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(p)
+			}
+			fmt.Printf("Rolled back proposal %s -> status=%s revert_commit=%s\n", p.ID, p.Status, p.RollbackCommitSHA)
+			return nil
+		},
+	}
+	rollbackCmd.Flags().StringVar(&rollbackReason, "reason", "", "Reason for rolling back the merged proposal")
+
+	propCmd.AddCommand(listCmd, showCmd, approveCmd, rejectCmd, verifyCmd, rollbackCmd, crossClusterCmd)
 	return propCmd
+}
+
+func newRunbookCmd() *cobra.Command {
+	rbCmd := &cobra.Command{
+		Use:   "runbook",
+		Short: "Manage declarative custom remediation Runbooks",
+	}
+
+	var file string
+	var sign bool
+	applyCmd := &cobra.Command{
+		Use:   "apply -f <runbook.yaml>",
+		Short: "Apply a Runbook YAML/JSON manifest (optionally HMAC-signed by platform admin)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			dec := yaml.NewDecoder(bytes.NewReader(raw))
+			var applied []domain.Runbook
+			endpoint := "/api/v1/runbooks"
+			if sign {
+				endpoint += "?sign=true"
+			}
+			for {
+				var doc any
+				err := dec.Decode(&doc)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return fmt.Errorf("parse runbook file: %w", err)
+				}
+				if doc == nil {
+					continue
+				}
+				var saved domain.Runbook
+				if err := apiCall(http.MethodPost, endpoint, doc, &saved); err != nil {
+					return err
+				}
+				applied = append(applied, saved)
+				if !flagJSON {
+					fmt.Printf("Applied Runbook %s (%s) tenant=%s action=%s strategy=%s signed=%v enabled=%v\n",
+						saved.Name, saved.ID, saved.TenantID, saved.Action, saved.PatchStrategy, saved.SignatureVerified, saved.Enabled)
+				}
+			}
+			if flagJSON {
+				return printJSON(applied)
+			}
+			return nil
+		},
+	}
+	applyCmd.Flags().StringVarP(&file, "file", "f", "", "Path to Runbook YAML or JSON file")
+	applyCmd.Flags().BoolVar(&sign, "sign", false, "Request Hub HMAC-SHA256 cryptographic signature (admin only)")
+	_ = applyCmd.MarkFlagRequired("file")
+
+	var tenantID, clusterID string
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List custom Runbooks",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			q := url.Values{}
+			if tenantID != "" {
+				q.Set("tenant_id", tenantID)
+			}
+			if clusterID != "" {
+				q.Set("cluster_id", clusterID)
+			}
+			path := "/api/v1/runbooks"
+			if enc := q.Encode(); enc != "" {
+				path += "?" + enc
+			}
+			var list []domain.Runbook
+			if err := apiCall(http.MethodGet, path, nil, &list); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(list)
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tTENANT\tNAME\tACTION\tSTRATEGY\tSIGNALS\tSIGNED\tENABLED")
+			for _, rb := range list {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%v\t%v\n",
+					rb.ID, rb.TenantID, rb.Name, rb.Action, rb.PatchStrategy, strings.Join(rb.SignalTypes, ","), rb.SignatureVerified, rb.Enabled)
+			}
+			return tw.Flush()
+		},
+	}
+	listCmd.Flags().StringVar(&tenantID, "tenant-id", "", "Filter by tenant ID")
+	listCmd.Flags().StringVar(&clusterID, "cluster-id", "", "Filter by cluster ID")
+
+	getCmd := &cobra.Command{
+		Use:   "get <runbook-id-or-name>",
+		Short: "Show details of a custom Runbook",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var rb domain.Runbook
+			if err := apiCall(http.MethodGet, "/api/v1/runbooks/"+url.PathEscape(args[0]), nil, &rb); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(rb)
+			}
+			fmt.Printf("Runbook:   %s (%s)\n", rb.Name, rb.ID)
+			fmt.Printf("Tenant:    %s | Cluster: %s\n", rb.TenantID, valueOrDash(rb.ClusterID))
+			fmt.Printf("Signals:   %s | Namespace: %s\n", strings.Join(rb.SignalTypes, ", "), rb.NamespacePattern)
+			fmt.Printf("Action:    %s | Strategy: %s | Confidence: %.2f | Priority: %d\n", rb.Action, rb.PatchStrategy, rb.Confidence, rb.Priority)
+			fmt.Printf("Signed:    %v | Enabled: %v\n", rb.SignatureVerified, rb.Enabled)
+			if len(rb.PatchParams) > 0 {
+				fmt.Printf("Params:    %v\n", rb.PatchParams)
+			}
+			return nil
+		},
+	}
+
+	deleteCmd := &cobra.Command{
+		Use:   "delete <runbook-id-or-name>",
+		Short: "Delete a custom Runbook (admin only)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			var resp map[string]string
+			if err := apiCall(http.MethodDelete, "/api/v1/runbooks/"+url.PathEscape(args[0]), nil, &resp); err != nil {
+				return err
+			}
+			if flagJSON {
+				return printJSON(resp)
+			}
+			fmt.Printf("Deleted Runbook %s (%s)\n", resp["name"], resp["deleted"])
+			return nil
+		},
+	}
+
+	rbCmd.AddCommand(applyCmd, listCmd, getCmd, deleteCmd)
+	return rbCmd
 }
 
 func newRancherCmd() *cobra.Command {

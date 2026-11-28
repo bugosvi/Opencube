@@ -680,6 +680,13 @@ func TestV2HardeningAutoGitFallbackCooldownLLMDisagreementAndWebhooks(t *testing
 	if firstAuto.Proposal == nil || firstAuto.Proposal.Effect != domain.PolicyEffectAutoGit {
 		t.Fatalf("expected first OOM signal to auto-git merge, got %+v", firstAuto.Proposal)
 	}
+	// Mark the first auto-git merge as soak-verified so the subsequent OOM signal exercises
+	// the post-merge auto-git cooldown window rather than triggering an unverified soak rollback.
+	var verifiedAuto domain.Proposal
+	doReq(t, ts.URL, adminTok, http.MethodPost, "/api/v1/proposals/"+firstAuto.Proposal.ID+"/verify", map[string]any{}, http.StatusOK, &verifiedAuto)
+	if verifiedAuto.VerifiedAt == nil {
+		t.Fatalf("expected verified_at to be stamped on verified proposal, got %+v", verifiedAuto)
+	}
 	var secondCooldown hub.SignalProcessResult
 	doReq(t, ts.URL, clsLocal.AgentToken, http.MethodPost, "/api/v1/signals", map[string]any{
 		"cluster_id":    clsLocal.Cluster.ID,

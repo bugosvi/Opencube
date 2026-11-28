@@ -66,6 +66,26 @@ func sampleClusterData() explorer.ClusterData {
 	return explorer.ClusterData{
 		Cluster: cls,
 		Now:     now,
+		Runbooks: []domain.Runbook{
+			{
+				ID:                "rb-payments-oom",
+				TenantID:          "tenant-payments",
+				Name:              "payments-oom-rightsize",
+				Description:       "Rightsize memory for payments workloads on OOMKilled",
+				ClusterID:         "cls-prod-1",
+				SignalTypes:       []string{"OOMKilled"},
+				NamespacePattern:  "payments*",
+				Action:            "rightsize-memory",
+				PatchStrategy:     "auto",
+				PatchParams:       map[string]string{"memory_bump_percent": "50"},
+				Confidence:        0.95,
+				Priority:          200,
+				SignatureVerified: true,
+				Enabled:           true,
+				CreatedAt:         now.Add(-24 * time.Hour),
+				UpdatedAt:         now.Add(-24 * time.Hour),
+			},
+		},
 		Policies: []domain.GuardrailPolicy{
 			{
 				ID:          "pol-ns-deny",
@@ -253,8 +273,8 @@ func TestBuildExplorerResources_WorkloadsNamespacesServicesSummary(t *testing.T)
 	if sum.NodeCount != 4 || sum.ReadyNodes != 4 {
 		t.Fatalf("expected 4 ready nodes, got %d/%d", sum.ReadyNodes, sum.NodeCount)
 	}
-	if sum.CRDCount != 8 {
-		t.Fatalf("expected 8 CRDs, got %d", sum.CRDCount)
+	if sum.CRDCount != 9 {
+		t.Fatalf("expected 9 CRDs, got %d", sum.CRDCount)
 	}
 	if sum.OpenIncidents != 1 || sum.SidecarCount != 1 {
 		t.Fatalf("expected 1 open incident and 1 sidecar, got inc=%d sc=%d", sum.OpenIncidents, sum.SidecarCount)
@@ -323,12 +343,13 @@ func TestBuildExplorerResources_WorkloadsNamespacesServicesSummary(t *testing.T)
 func TestBuildCRDsAndInstances(t *testing.T) {
 	data := sampleClusterData()
 	crds := explorer.BuildCRDs(data)
-	if len(crds) != 8 {
-		t.Fatalf("expected 8 CRDs, got %d", len(crds))
+	if len(crds) != 9 {
+		t.Fatalf("expected 9 CRDs, got %d", len(crds))
 	}
 
 	expectedNames := []string{
 		"guardrailpolicies.opencube.io",
+		"runbooks.opencube.io",
 		"clusterregistrations.opencube.io",
 		"proposals.opencube.io",
 		"sidecarinjects.opencube.io",

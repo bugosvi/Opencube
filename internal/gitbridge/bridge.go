@@ -27,6 +27,19 @@ type PRResult struct {
 	PRURL     string `json:"pr_url"`
 }
 
+type RevertResult struct {
+	RevertCommitSHA string `json:"revert_commit_sha"`
+	RevertBranch    string `json:"revert_branch,omitempty"`
+	RevertPRURL     string `json:"revert_pr_url,omitempty"`
+}
+
+type CommitInfo struct {
+	SHA     string `json:"sha"`
+	Author  string `json:"author"`
+	Date    string `json:"date"`
+	Message string `json:"message"`
+}
+
 type Config struct {
 	GitHubAPIBase string // default https://api.github.com
 	GitHubToken   string
@@ -309,6 +322,9 @@ func (b *Bridge) OpenProposalPR(ctx context.Context, binding *domain.GitBinding,
 	if err := enforceBindingBoundary(binding, proposal); err != nil {
 		return nil, err
 	}
+	if err := ValidateManifestDryRunForLayout(InferLayoutFromPath(proposal.FilePath), proposal.FilePath, proposal.ProposedManifest); err != nil {
+		return nil, fmt.Errorf("pre-PR manifest dry-run failed: %w", err)
+	}
 	switch binding.Provider {
 	case domain.GitProviderLocal:
 		return b.openLocalPR(ctx, binding, proposal)
@@ -353,6 +369,333 @@ func (b *Bridge) CloseProposalPR(ctx context.Context, binding *domain.GitBinding
 		return b.closeGitLabMR(ctx, binding, proposal)
 	default:
 		return fmt.Errorf("unsupported git provider %q", binding.Provider)
+	}
+}
+
+func isValidCommitRefSHA(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// RevertProposalMerge reverts a merged proposal commit on the cluster's GitOps base branch.
+// For local repositories, merge commits (2+ parents) are reverted with `git revert -m 1 --no-edit <sha>`
+// and single-parent commits with `git revert --no-edit <sha>`.
+func (b *Bridge) RevertProposalMerge(ctx context.Context, binding *domain.GitBinding, mergeCommitSHA, reason string) (*RevertResult, error) {
+	if binding == nil {
+		return nil, errors.New("missing git binding for revert")
+	}
+	sha := strings.TrimSpace(mergeCommitSHA)
+	if !isValidCommitRefSHA(sha) {
+		return nil, fmt.Errorf("invalid merge commit SHA %q", mergeCommitSHA)
+	}
+	baseBranch := strings.TrimSpace(binding.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return nil, fmt.Errorf("invalid git base_branch: %w", err)
+	}
+
+	switch binding.Provider {
+	case domain.GitProviderLocal:
+		return b.revertLocalMerge(ctx, binding, baseBranch, sha, reason)
+	case domain.GitProviderGitHub:
+		return b.revertGitHubMerge(ctx, binding, baseBranch, sha, reason)
+	case domain.GitProviderGitLab:
+		return b.revertGitLabMerge(ctx, binding, baseBranch, sha, reason)
+	default:
+		return nil, fmt.Errorf("unsupported git provider %q", binding.Provider)
+	}
+}
+
+func (b *Bridge) revertLocalMerge(ctx context.Context, binding *domain.GitBinding, baseBranch, sha, reason string) (*RevertResult, error) {
+	b.localMu.Lock()
+	defer b.localMu.Unlock()
+
+	repoPath, err := b.resolveLocalPath(binding)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := runGit(ctx, repoPath, "checkout", baseBranch); err != nil {
+		return nil, err
+	}
+
+	parentsOut, err := runGit(ctx, repoPath, "rev-list", "--parents", "-n", "1", sha)
+	if err != nil {
+		return nil, fmt.Errorf("inspect commit parents for %s: %w", sha, err)
+	}
+	parentFields := strings.Fields(strings.TrimSpace(parentsOut))
+	if len(parentFields) < 2 {
+		return nil, fmt.Errorf("cannot revert root commit %s without parent", sha)
+	}
+
+	revertArgs := []string{"-c", "user.name=OpenCube Git Bridge", "-c", "user.email=gitbridge@opencube.io", "revert"}
+	if len(parentFields) >= 3 {
+		revertArgs = append(revertArgs, "-m", "1")
+	}
+	revertArgs = append(revertArgs, "--no-edit", sha)
+
+	if _, err := runGit(ctx, repoPath, revertArgs...); err != nil {
+		_, _ = runGit(ctx, repoPath, "revert", "--abort")
+		return nil, fmt.Errorf("git revert %s: %w", sha, err)
+	}
+
+	headOut, err := runGit(ctx, repoPath, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	revSHA := strings.TrimSpace(headOut)
+	repoLink := strings.TrimRight(binding.RepoURL, "/")
+	if repoLink == "" {
+		repoLink = "https://git.opencube.local/" + binding.ClusterID
+	}
+	return &RevertResult{
+		RevertCommitSHA: revSHA,
+		RevertBranch:    baseBranch,
+		RevertPRURL:     fmt.Sprintf("%s/commit/%s", repoLink, revSHA),
+	}, nil
+}
+
+func (b *Bridge) revertGitHubMerge(ctx context.Context, binding *domain.GitBinding, baseBranch, sha, reason string) (*RevertResult, error) {
+	owner, repo := parseOwnerRepo(binding)
+	if owner == "" || repo == "" {
+		return nil, fmt.Errorf("cannot parse GitHub owner/repo from %q", binding.RepoURL)
+	}
+	apiBase := strings.TrimRight(b.cfg.GitHubAPIBase, "/")
+
+	var commitResp struct {
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/commits/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha)), nil, &commitResp, true); err != nil {
+		return nil, fmt.Errorf("github get commit %s: %w", sha, err)
+	}
+	if len(commitResp.Parents) == 0 {
+		return nil, fmt.Errorf("github commit %s has no parent to revert to", sha)
+	}
+	parentSHA := commitResp.Parents[0].SHA
+
+	var parentCommit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/commits/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(parentSHA)), nil, &parentCommit, true); err != nil {
+		return nil, fmt.Errorf("github get parent commit %s: %w", parentSHA, err)
+	}
+
+	var baseRef struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s", apiBase, url.PathEscape(owner), url.PathEscape(repo), escapeGitPath(baseBranch)), nil, &baseRef, true); err != nil {
+		return nil, fmt.Errorf("github get base ref: %w", err)
+	}
+
+	short := sha
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	msg := fmt.Sprintf("Revert %s", short)
+	if strings.TrimSpace(reason) != "" {
+		msg += "\n\nReason: " + strings.TrimSpace(reason)
+	}
+	var createdCommit struct {
+		SHA string `json:"sha"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/commits", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
+		"message": msg,
+		"tree":    parentCommit.Tree.SHA,
+		"parents": []string{baseRef.Object.SHA},
+	}, &createdCommit, true); err != nil {
+		return nil, fmt.Errorf("github create revert commit: %w", err)
+	}
+
+	rollbackBranch := fmt.Sprintf("opencube/rollback/%s", short)
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/git/refs", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
+		"ref": "refs/heads/" + rollbackBranch,
+		"sha": createdCommit.SHA,
+	}, nil, true); err != nil {
+		return nil, fmt.Errorf("github create rollback branch: %w", err)
+	}
+
+	var prResp struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/%s/pulls", apiBase, url.PathEscape(owner), url.PathEscape(repo)), map[string]any{
+		"title": fmt.Sprintf("[OpenCube Rollback] Revert %s", short),
+		"head":  rollbackBranch,
+		"base":  baseBranch,
+		"body":  msg,
+	}, &prResp, true); err != nil {
+		return nil, fmt.Errorf("github create rollback PR: %w", err)
+	}
+
+	var mergeResp struct {
+		SHA string `json:"sha"`
+	}
+	if err := b.doJSON(ctx, http.MethodPut, fmt.Sprintf("%s/repos/%s/%s/pulls/%d/merge", apiBase, url.PathEscape(owner), url.PathEscape(repo), prResp.Number), map[string]any{
+		"commit_title": fmt.Sprintf("Revert %s", short),
+		"merge_method": "merge",
+	}, &mergeResp, true); err != nil {
+		return nil, fmt.Errorf("github merge rollback PR: %w", err)
+	}
+	finalSHA := mergeResp.SHA
+	if finalSHA == "" {
+		finalSHA = createdCommit.SHA
+	}
+	return &RevertResult{
+		RevertCommitSHA: finalSHA,
+		RevertBranch:    rollbackBranch,
+		RevertPRURL:     prResp.HTMLURL,
+	}, nil
+}
+
+func (b *Bridge) revertGitLabMerge(ctx context.Context, binding *domain.GitBinding, baseBranch, sha, _ string) (*RevertResult, error) {
+	rawProj := parseGitLabProject(binding)
+	if rawProj == "" {
+		return nil, fmt.Errorf("cannot parse GitLab project from %q", binding.RepoURL)
+	}
+	proj := url.PathEscape(rawProj)
+	apiBase := strings.TrimRight(b.cfg.GitLabAPIBase, "/")
+	var resp struct {
+		ID     string `json:"id"`
+		WebURL string `json:"web_url"`
+	}
+	if err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/projects/%s/repository/commits/%s/revert", apiBase, proj, url.PathEscape(sha)), map[string]any{
+		"branch": baseBranch,
+	}, &resp, false); err != nil {
+		return nil, fmt.Errorf("gitlab revert commit %s: %w", sha, err)
+	}
+	return &RevertResult{
+		RevertCommitSHA: resp.ID,
+		RevertBranch:    baseBranch,
+		RevertPRURL:     resp.WebURL,
+	}, nil
+}
+
+// RecentCommits returns the most recent commits on binding.BaseBranch for read-only RCA tooling.
+func (b *Bridge) RecentCommits(ctx context.Context, binding *domain.GitBinding, limit int) ([]CommitInfo, error) {
+	if b == nil || binding == nil {
+		return nil, errors.New("missing git binding")
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	baseBranch := strings.TrimSpace(binding.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return nil, fmt.Errorf("invalid base branch: %w", err)
+	}
+
+	switch binding.Provider {
+	case domain.GitProviderLocal:
+		b.localMu.RLock()
+		defer b.localMu.RUnlock()
+		repoPath, err := b.resolveLocalPath(binding)
+		if err != nil {
+			return nil, err
+		}
+		out, err := runGit(ctx, repoPath, "log", fmt.Sprintf("-n%d", limit), "--format=%H%x1f%an%x1f%aI%x1f%s", baseBranch)
+		if err != nil {
+			return nil, err
+		}
+		var commits []CommitInfo
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			parts := strings.SplitN(line, "\x1f", 4)
+			if len(parts) < 4 {
+				continue
+			}
+			commits = append(commits, CommitInfo{
+				SHA:     parts[0],
+				Author:  parts[1],
+				Date:    parts[2],
+				Message: parts[3],
+			})
+		}
+		return commits, nil
+
+	case domain.GitProviderGitHub:
+		owner, repo := parseOwnerRepo(binding)
+		if owner == "" || repo == "" {
+			return nil, fmt.Errorf("cannot parse GitHub owner/repo from %q", binding.RepoURL)
+		}
+		apiBase := strings.TrimRight(b.cfg.GitHubAPIBase, "/")
+		var ghCommits []struct {
+			SHA    string `json:"sha"`
+			Commit struct {
+				Message string `json:"message"`
+				Author  struct {
+					Name string `json:"name"`
+					Date string `json:"date"`
+				} `json:"author"`
+			} `json:"commit"`
+		}
+		u := fmt.Sprintf("%s/repos/%s/%s/commits?sha=%s&per_page=%d", apiBase, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(baseBranch), limit)
+		if err := b.doJSON(ctx, http.MethodGet, u, nil, &ghCommits, true); err != nil {
+			return nil, err
+		}
+		out := make([]CommitInfo, 0, len(ghCommits))
+		for _, c := range ghCommits {
+			firstLine := strings.SplitN(c.Commit.Message, "\n", 2)[0]
+			out = append(out, CommitInfo{
+				SHA:     c.SHA,
+				Author:  c.Commit.Author.Name,
+				Date:    c.Commit.Author.Date,
+				Message: firstLine,
+			})
+		}
+		return out, nil
+
+	case domain.GitProviderGitLab:
+		rawProj := parseGitLabProject(binding)
+		if rawProj == "" {
+			return nil, fmt.Errorf("cannot parse GitLab project from %q", binding.RepoURL)
+		}
+		proj := url.PathEscape(rawProj)
+		apiBase := strings.TrimRight(b.cfg.GitLabAPIBase, "/")
+		var glCommits []struct {
+			ID         string `json:"id"`
+			AuthorName string `json:"author_name"`
+			CreatedAt  string `json:"created_at"`
+			Title      string `json:"title"`
+		}
+		u := fmt.Sprintf("%s/projects/%s/repository/commits?ref_name=%s&per_page=%d", apiBase, proj, url.QueryEscape(baseBranch), limit)
+		if err := b.doJSON(ctx, http.MethodGet, u, nil, &glCommits, false); err != nil {
+			return nil, err
+		}
+		out := make([]CommitInfo, 0, len(glCommits))
+		for _, c := range glCommits {
+			out = append(out, CommitInfo{
+				SHA:     c.ID,
+				Author:  c.AuthorName,
+				Date:    c.CreatedAt,
+				Message: c.Title,
+			})
+		}
+		return out, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported git provider %q", binding.Provider)
 	}
 }
 

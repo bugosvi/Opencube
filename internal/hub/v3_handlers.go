@@ -835,6 +835,7 @@ func (s *Server) handleCrossClusterProposal(w http.ResponseWriter, r *http.Reque
 				prop.Approvals = []string{approvedBy}
 				prop.GitCommitSHA = mergeSHA
 				prop.Status = domain.ProposalStatusApproved
+				s.stampProposalMergeSoak(prop, time.Now().UTC())
 				prop.ArgoSyncResult = "Auto-merged canary PR to Git; Argo CD sync pending"
 				if cls.ArgoBinding != nil && s.cfg.ArgoAdapter != nil {
 					if snap, rerr := s.cfg.ArgoAdapter.RefreshStatus(r.Context(), cls.ArgoBinding, mergeSHA); rerr == nil {

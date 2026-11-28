@@ -24,8 +24,10 @@ var (
 	ErrTenantHasResources     = errors.New("cannot delete tenant while clusters are still assigned to it")
 	ErrInvalidProposalState    = errors.New("proposal is not in proposed state")
 	ErrDuplicateApproval       = errors.New("operator has already approved this proposal")
-	ErrDuplicateOpenProposal   = errors.New("an open proposal already exists for this workload and action")
-	ErrPolicyOwnershipConflict = errors.New("policy ownership conflict: forbidden cross-tenant or platform-global policy modification")
+	ErrDuplicateOpenProposal    = errors.New("an open proposal already exists for this workload and action")
+	ErrPolicyOwnershipConflict  = errors.New("policy ownership conflict: forbidden cross-tenant or platform-global policy modification")
+	ErrRunbookOwnershipConflict = errors.New("runbook ownership conflict: forbidden cross-tenant runbook modification")
+	ErrProposalAlreadyRolledBack = errors.New("proposal is already rolled back or not eligible for rollback")
 )
 
 type Store struct {
@@ -237,6 +239,35 @@ CREATE TABLE IF NOT EXISTS proposals (
 	monitoring_url TEXT NOT NULL DEFAULT '',
 	argo_ui_url TEXT NOT NULL DEFAULT '',
 	actor_id TEXT NOT NULL,
+	merged_at TEXT NOT NULL DEFAULT '',
+	soak_until TEXT NOT NULL DEFAULT '',
+	verified_at TEXT NOT NULL DEFAULT '',
+	verified_by TEXT NOT NULL DEFAULT '',
+	rolled_back_at TEXT NOT NULL DEFAULT '',
+	rollback_commit_sha TEXT NOT NULL DEFAULT '',
+	rollback_pr_url TEXT NOT NULL DEFAULT '',
+	rollback_reason TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runbooks (
+	id TEXT PRIMARY KEY,
+	tenant_id TEXT NOT NULL DEFAULT 'default',
+	name TEXT NOT NULL UNIQUE,
+	description TEXT NOT NULL DEFAULT '',
+	cluster_id TEXT NOT NULL DEFAULT '',
+	signal_types_json TEXT NOT NULL DEFAULT '[]',
+	namespace_pattern TEXT NOT NULL DEFAULT '*',
+	action TEXT NOT NULL,
+	patch_strategy TEXT NOT NULL DEFAULT 'auto',
+	patch_params_json TEXT NOT NULL DEFAULT '{}',
+	confidence REAL NOT NULL DEFAULT 0.90,
+	priority INTEGER NOT NULL DEFAULT 100,
+	signature TEXT NOT NULL DEFAULT '',
+	signature_verified INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_by TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -309,6 +340,14 @@ END;
 		{"proposals", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
 		{"proposals", "coordination_id", "TEXT NOT NULL DEFAULT ''"},
 		{"proposals", "is_canary", "INTEGER NOT NULL DEFAULT 0"},
+		{"proposals", "merged_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "soak_until", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "verified_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "verified_by", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rolled_back_at", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_commit_sha", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_pr_url", "TEXT NOT NULL DEFAULT ''"},
+		{"proposals", "rollback_reason", "TEXT NOT NULL DEFAULT ''"},
 		{"audit_events", "tenant_id", "TEXT NOT NULL DEFAULT 'default'"},
 	}
 	for _, col := range upgradedColumns {
@@ -338,6 +377,8 @@ END;
 		`CREATE INDEX IF NOT EXISTS idx_proposals_tenant_id ON proposals(tenant_id, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_coordination_id ON proposals(coordination_id) WHERE coordination_id != ''`,
 		`CREATE INDEX IF NOT EXISTS idx_proposals_autogit_cooldown ON proposals(cluster_id, namespace, resource_name, action, effect, status, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_proposals_soak ON proposals(cluster_id, namespace, resource_name, status, soak_until)`,
+		`CREATE INDEX IF NOT EXISTS idx_runbooks_tenant_enabled ON runbooks(tenant_id, enabled, priority DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_sidecar_bindings_cluster ON sidecar_bindings(cluster_id, namespace, enabled)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_cluster_seq ON audit_events(cluster_id, seq DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_proposal_seq ON audit_events(proposal_id, seq DESC)`,
@@ -1648,15 +1689,19 @@ func (s *Store) CreateProposal(ctx context.Context, p *domain.Proposal) error {
 			file_path, proposed_manifest, unified_diff,
 			policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 			status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
-			monitoring_url, argo_ui_url, actor_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			monitoring_url, argo_ui_url, actor_id,
+			merged_at, soak_until, verified_at, verified_by, rolled_back_at, rollback_commit_sha, rollback_pr_url, rollback_reason,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		p.ID, p.TenantID, p.ClusterID, p.CoordinationID, isCanaryInt, p.IncidentID, p.SignalID, p.RuleID, p.Action, p.Title, p.Rationale,
 		p.Namespace, p.ResourceKind, p.ResourceName, string(p.Severity), p.ReplicaDelta, p.Confidence, p.RCASummary,
 		p.FilePath, p.ProposedManifest, p.UnifiedDiff,
 		p.PolicyID, p.PolicyName, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(approvalsJSON),
 		string(p.Status), p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult,
-		p.MonitoringURL, p.ArgoUIURL, p.ActorID, fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt),
+		p.MonitoringURL, p.ArgoUIURL, p.ActorID,
+		fmtOptTime(p.MergedAt), fmtOptTime(p.SoakUntil), fmtOptTime(p.VerifiedAt), p.VerifiedBy, fmtOptTime(p.RolledBackAt), p.RollbackCommitSHA, p.RollbackPRURL, p.RollbackReason,
+		fmtTime(p.CreatedAt), fmtTime(p.UpdatedAt),
 	)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
@@ -1681,9 +1726,15 @@ func (s *Store) UpdateProposal(ctx context.Context, p *domain.Proposal) error {
 		UPDATE proposals SET
 			effect = ?, decision_reason = ?, required_reviewers = ?,
 			status = ?, approvals_json = ?, confidence = ?, rca_summary = ?, git_branch = ?, git_commit_sha = ?, pr_number = ?, pr_url = ?,
-			approved_by = ?, argo_sync_result = ?, updated_at = ?
+			approved_by = ?, argo_sync_result = ?,
+			merged_at = ?, soak_until = ?, verified_at = ?, verified_by = ?,
+			rolled_back_at = ?, rollback_commit_sha = ?, rollback_pr_url = ?, rollback_reason = ?,
+			updated_at = ?
 		WHERE id = ?
-	`, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(p.Status), string(approvalsJSON), p.Confidence, p.RCASummary, p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult, fmtTime(p.UpdatedAt), p.ID)
+	`, string(p.Effect), p.DecisionReason, p.RequiredReviewers, string(p.Status), string(approvalsJSON), p.Confidence, p.RCASummary, p.GitBranch, p.GitCommitSHA, p.PRNumber, p.PRURL, p.ApprovedBy, p.ArgoSyncResult,
+		fmtOptTime(p.MergedAt), fmtOptTime(p.SoakUntil), fmtOptTime(p.VerifiedAt), p.VerifiedBy,
+		fmtOptTime(p.RolledBackAt), p.RollbackCommitSHA, p.RollbackPRURL, p.RollbackReason,
+		fmtTime(p.UpdatedAt), p.ID)
 	if err != nil {
 		return err
 	}
@@ -1832,14 +1883,16 @@ func (s *Store) FindRecentAutoGitProposal(ctx context.Context, clusterID, namesp
 func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal, error) {
 	var p domain.Proposal
 	var isCanaryInt int
-	var sev, effect, approvalsJSON, status, createdAt, updatedAt string
+	var sev, effect, approvalsJSON, status, mergedAt, soakUntil, verifiedAt, rolledBackAt, createdAt, updatedAt string
 	err := scanner.Scan(
 		&p.ID, &p.TenantID, &p.ClusterID, &p.CoordinationID, &isCanaryInt, &p.IncidentID, &p.SignalID, &p.RuleID, &p.Action, &p.Title, &p.Rationale,
 		&p.Namespace, &p.ResourceKind, &p.ResourceName, &sev, &p.ReplicaDelta, &p.Confidence, &p.RCASummary,
 		&p.FilePath, &p.ProposedManifest, &p.UnifiedDiff,
 		&p.PolicyID, &p.PolicyName, &effect, &p.DecisionReason, &p.RequiredReviewers, &approvalsJSON,
 		&status, &p.GitBranch, &p.GitCommitSHA, &p.PRNumber, &p.PRURL, &p.ApprovedBy, &p.ArgoSyncResult,
-		&p.MonitoringURL, &p.ArgoUIURL, &p.ActorID, &createdAt, &updatedAt,
+		&p.MonitoringURL, &p.ArgoUIURL, &p.ActorID,
+		&mergedAt, &soakUntil, &verifiedAt, &p.VerifiedBy, &rolledBackAt, &p.RollbackCommitSHA, &p.RollbackPRURL, &p.RollbackReason,
+		&createdAt, &updatedAt,
 	)
 	if err != nil {
 		return p, err
@@ -1850,6 +1903,10 @@ func scanProposal(scanner interface{ Scan(dest ...any) error }) (domain.Proposal
 	p.Effect = domain.PolicyEffect(effect)
 	_ = json.Unmarshal([]byte(approvalsJSON), &p.Approvals)
 	p.Status = domain.ProposalStatus(status)
+	p.MergedAt = parseOptTime(mergedAt)
+	p.SoakUntil = parseOptTime(soakUntil)
+	p.VerifiedAt = parseOptTime(verifiedAt)
+	p.RolledBackAt = parseOptTime(rolledBackAt)
 	p.CreatedAt = parseTime(createdAt)
 	p.UpdatedAt = parseTime(updatedAt)
 	return p, nil
@@ -1861,8 +1918,131 @@ const proposalColumns = `
 	file_path, proposed_manifest, unified_diff,
 	policy_id, policy_name, effect, decision_reason, required_reviewers, approvals_json,
 	status, git_branch, git_commit_sha, pr_number, pr_url, approved_by, argo_sync_result,
-	monitoring_url, argo_ui_url, actor_id, created_at, updated_at
+	monitoring_url, argo_ui_url, actor_id,
+	merged_at, soak_until, verified_at, verified_by, rolled_back_at, rollback_commit_sha, rollback_pr_url, rollback_reason,
+	created_at, updated_at
 `
+
+func fmtOptTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return fmtTime(*t)
+}
+
+func parseOptTime(s string) *time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	t := parseTime(s)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+// FindActiveSoakingProposals returns recently merged auto-git proposals for the same workload
+// whose soak window has not expired and which have neither been verified nor rolled back.
+func (s *Store) FindActiveSoakingProposals(ctx context.Context, clusterID, namespace, resourceName string, now time.Time) ([]domain.Proposal, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+proposalColumns+` FROM proposals
+		WHERE cluster_id = ? AND namespace = ? AND resource_name = ?
+		  AND effect = 'auto-git'
+		  AND status IN ('approved', 'synced')
+		  AND soak_until != ''
+		  AND verified_at = ''
+		  AND rolled_back_at = ''
+		ORDER BY merged_at DESC, updated_at DESC LIMIT 10
+	`, clusterID, namespace, resourceName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Proposal
+	for rows.Next() {
+		p, err := scanProposal(rows)
+		if err != nil {
+			return nil, err
+		}
+		if p.SoakUntil != nil && now.Before(*p.SoakUntil) {
+			out = append(out, p)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ClaimProposalRollback atomically claims a merged proposal for rollback, returning the prior status
+// so callers can roll back the claim if git revert fails.
+func (s *Store) ClaimProposalRollback(ctx context.Context, proposalID, reason string) (domain.ProposalStatus, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM proposals WHERE id = ?`, proposalID).Scan(&curStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	st := domain.ProposalStatus(curStatus)
+	if st != domain.ProposalStatusApproved && st != domain.ProposalStatusSynced {
+		return st, ErrProposalAlreadyRolledBack
+	}
+	now := time.Now().UTC()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE proposals
+		SET status = 'rolled_back', rolled_back_at = ?, rollback_reason = ?, updated_at = ?
+		WHERE id = ? AND status IN ('approved', 'synced')
+	`, fmtTime(now), reason, fmtTime(now), proposalID)
+	if err != nil {
+		return st, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return st, ErrProposalAlreadyRolledBack
+	}
+	if err := tx.Commit(); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+// RevertProposalRollbackClaim restores a proposal's prior status if a git revert fails after claiming.
+func (s *Store) RevertProposalRollbackClaim(ctx context.Context, proposalID string, prevStatus domain.ProposalStatus) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE proposals
+		SET status = ?, rolled_back_at = '', rollback_reason = '', updated_at = ?
+		WHERE id = ? AND status = 'rolled_back' AND rollback_commit_sha = ''
+	`, string(prevStatus), fmtTime(time.Now().UTC()), proposalID)
+	return err
+}
+
+// MarkProposalVerified stamps verified_at and verified_by on a merged proposal.
+func (s *Store) MarkProposalVerified(ctx context.Context, proposalID, verifiedBy string, verifiedAt time.Time) (*domain.Proposal, error) {
+	if verifiedAt.IsZero() {
+		verifiedAt = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE proposals
+		SET verified_at = ?, verified_by = ?, updated_at = ?
+		WHERE id = ? AND status IN ('approved', 'synced')
+	`, fmtTime(verifiedAt), verifiedBy, fmtTime(time.Now().UTC()), proposalID)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		if _, gerr := s.GetProposal(ctx, proposalID); gerr != nil {
+			return nil, gerr
+		}
+		return nil, ErrInvalidProposalState
+	}
+	return s.GetProposal(ctx, proposalID)
+}
 
 func (s *Store) GetProposal(ctx context.Context, id string) (*domain.Proposal, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+proposalColumns+` FROM proposals WHERE id = ?`, id)
@@ -2218,4 +2398,218 @@ func (s *Store) ComputeOverviewForTenant(ctx context.Context, mode domain.HubMod
 		return nil, err
 	}
 	return ov, nil
+}
+
+// =========================================================================
+// Custom Runbooks (Track 2 — declarative tenant-scoped remediation rules)
+// =========================================================================
+
+const runbookColumns = `
+	id, tenant_id, name, description, cluster_id, signal_types_json, namespace_pattern,
+	action, patch_strategy, patch_params_json, confidence, priority,
+	signature, signature_verified, enabled, created_by, created_at, updated_at
+`
+
+func scanRunbook(scanner interface{ Scan(dest ...any) error }) (domain.Runbook, error) {
+	var rb domain.Runbook
+	var sigTypesJSON, paramsJSON, createdAt, updatedAt string
+	var sigVerified, enabled int
+	err := scanner.Scan(
+		&rb.ID, &rb.TenantID, &rb.Name, &rb.Description, &rb.ClusterID, &sigTypesJSON, &rb.NamespacePattern,
+		&rb.Action, &rb.PatchStrategy, &paramsJSON, &rb.Confidence, &rb.Priority,
+		&rb.Signature, &sigVerified, &enabled, &rb.CreatedBy, &createdAt, &updatedAt,
+	)
+	if err != nil {
+		return rb, err
+	}
+	rb.TenantID = normTenant(rb.TenantID)
+	_ = json.Unmarshal([]byte(sigTypesJSON), &rb.SignalTypes)
+	_ = json.Unmarshal([]byte(paramsJSON), &rb.PatchParams)
+	if rb.PatchParams == nil {
+		rb.PatchParams = map[string]string{}
+	}
+	rb.SignatureVerified = sigVerified != 0
+	rb.Enabled = enabled != 0
+	rb.CreatedAt = parseTime(createdAt)
+	rb.UpdatedAt = parseTime(updatedAt)
+	return rb, nil
+}
+
+func (s *Store) UpsertRunbook(ctx context.Context, rb *domain.Runbook) error {
+	return s.UpsertRunbookChecked(ctx, rb, normTenant(rb.TenantID), true)
+}
+
+func (s *Store) UpsertRunbookChecked(ctx context.Context, rb *domain.Runbook, callerTenantID string, isPlatformAdmin bool) error {
+	if rb == nil {
+		return fmt.Errorf("runbook is required")
+	}
+	rb.TenantID = normTenant(rb.TenantID)
+	if !isPlatformAdmin && normTenant(callerTenantID) != rb.TenantID {
+		return ErrRunbookOwnershipConflict
+	}
+	if err := rb.Validate(); err != nil {
+		return err
+	}
+	if rb.ID == "" {
+		rb.ID = NewID("rb")
+	}
+	now := time.Now().UTC()
+	if rb.CreatedAt.IsZero() {
+		rb.CreatedAt = now
+	}
+	rb.UpdatedAt = now
+	if rb.Priority == 0 {
+		rb.Priority = 100
+	}
+	if rb.Confidence <= 0 {
+		rb.Confidence = 0.90
+	}
+	if rb.PatchParams == nil {
+		rb.PatchParams = map[string]string{}
+	}
+	sigTypesJSON, err := json.Marshal(rb.SignalTypes)
+	if err != nil {
+		return err
+	}
+	paramsJSON, err := json.Marshal(rb.PatchParams)
+	if err != nil {
+		return err
+	}
+	sigVerifiedInt := 0
+	if rb.SignatureVerified {
+		sigVerifiedInt = 1
+	}
+	enabledInt := 0
+	if rb.Enabled {
+		enabledInt = 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID, existingTenant string
+	err = tx.QueryRowContext(ctx, `SELECT id, tenant_id FROM runbooks WHERE name = ?`, rb.Name).Scan(&existingID, &existingTenant)
+	if err == nil {
+		if !isPlatformAdmin && normTenant(existingTenant) != normTenant(callerTenantID) {
+			return ErrRunbookOwnershipConflict
+		}
+		rb.ID = existingID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO runbooks (
+			id, tenant_id, name, description, cluster_id, signal_types_json, namespace_pattern,
+			action, patch_strategy, patch_params_json, confidence, priority,
+			signature, signature_verified, enabled, created_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			tenant_id = excluded.tenant_id,
+			description = excluded.description,
+			cluster_id = excluded.cluster_id,
+			signal_types_json = excluded.signal_types_json,
+			namespace_pattern = excluded.namespace_pattern,
+			action = excluded.action,
+			patch_strategy = excluded.patch_strategy,
+			patch_params_json = excluded.patch_params_json,
+			confidence = excluded.confidence,
+			priority = excluded.priority,
+			signature = excluded.signature,
+			signature_verified = excluded.signature_verified,
+			enabled = excluded.enabled,
+			updated_at = excluded.updated_at
+	`, rb.ID, rb.TenantID, rb.Name, rb.Description, rb.ClusterID, string(sigTypesJSON), rb.NamespacePattern,
+		rb.Action, rb.PatchStrategy, string(paramsJSON), rb.Confidence, rb.Priority,
+		rb.Signature, sigVerifiedInt, enabledInt, rb.CreatedBy, fmtTime(rb.CreatedAt), fmtTime(rb.UpdatedAt))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) GetRunbook(ctx context.Context, idOrName string) (*domain.Runbook, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+runbookColumns+` FROM runbooks WHERE id = ? OR name = ?`, idOrName, idOrName)
+	rb, err := scanRunbook(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &rb, nil
+}
+
+func (s *Store) ListRunbooks(ctx context.Context, tenantID, clusterID string) ([]domain.Runbook, error) {
+	query := `SELECT ` + runbookColumns + ` FROM runbooks WHERE 1=1`
+	var args []any
+	if strings.TrimSpace(tenantID) != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, normTenant(tenantID))
+	}
+	if strings.TrimSpace(clusterID) != "" {
+		query += ` AND (cluster_id = '' OR cluster_id = ?)`
+		args = append(args, clusterID)
+	}
+	query += ` ORDER BY priority DESC, created_at ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Runbook
+	for rows.Next() {
+		rb, err := scanRunbook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rb)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListEnabledRunbooksForTenant(ctx context.Context, tenantID, clusterID string) ([]domain.Runbook, error) {
+	query := `SELECT ` + runbookColumns + ` FROM runbooks WHERE enabled = 1 AND tenant_id = ?`
+	args := []any{normTenant(tenantID)}
+	if strings.TrimSpace(clusterID) != "" {
+		query += ` AND (cluster_id = '' OR cluster_id = ?)`
+		args = append(args, clusterID)
+	}
+	query += ` ORDER BY priority DESC, created_at ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.Runbook
+	for rows.Next() {
+		rb, err := scanRunbook(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rb)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteRunbook(ctx context.Context, idOrName, callerTenantID string, isPlatformAdmin bool) error {
+	rb, err := s.GetRunbook(ctx, idOrName)
+	if err != nil {
+		return err
+	}
+	if !isPlatformAdmin && normTenant(rb.TenantID) != normTenant(callerTenantID) {
+		return ErrRunbookOwnershipConflict
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM runbooks WHERE id = ?`, rb.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

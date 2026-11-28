@@ -55,8 +55,15 @@ func main() {
 	llmAPIKey := flag.String("llm-api-key", os.Getenv("OPENCUBE_LLM_API_KEY"), "Optional Hub-scoped BYO LLM API key (never sent to agents or sidecars)")
 	llmModel := flag.String("llm-model", envOr("OPENCUBE_LLM_MODEL", llm.DefaultModel), "BYO LLM model identifier")
 	reposDir := flag.String("repos-dir", envOr("OPENCUBE_REPOS_DIR", "./opencube-gitops-repos"), "Directory for local GitOps repositories")
+	soakDurationStr := flag.String("soak-duration", envOr("OPENCUBE_SOAK_DURATION", "10m"), "Post-merge soak verification window for auto-git proposals (e.g. 10m)")
+	runbookSigningSecret := flag.String("runbook-signing-secret", os.Getenv("OPENCUBE_RUNBOOK_SIGNING_SECRET"), "HMAC-SHA256 signing secret for custom Runbooks (defaults to --signing-secret)")
 	uiDir := flag.String("ui-dir", os.Getenv("OPENCUBE_UI_DIR"), "Optional override directory for static UI assets")
 	flag.Parse()
+
+	soakDur, err := time.ParseDuration(strings.TrimSpace(*soakDurationStr))
+	if err != nil || soakDur <= 0 {
+		log.Fatalf("invalid --soak-duration %q: must be a positive duration (e.g. 10m)", *soakDurationStr)
+	}
 
 	var mode domain.HubMode
 	switch domain.HubMode(strings.TrimSpace(*hubMode)) {
@@ -133,12 +140,19 @@ func main() {
 		staticFS = emb
 	}
 
+	rbSecret := strings.TrimSpace(*runbookSigningSecret)
+	if rbSecret == "" {
+		rbSecret = signingSecret
+	}
+
 	srv := hub.NewServer(hub.Config{
-		HubMode:            mode,
-		PublicHubURL:       *publicURL,
-		AgentImage:         strings.TrimSpace(*agentImage),
-		CORSAllowedOrigins: splitCSV(*corsOrigins),
-		Store:              st,
+		HubMode:              mode,
+		PublicHubURL:         *publicURL,
+		AgentImage:           strings.TrimSpace(*agentImage),
+		CORSAllowedOrigins:   splitCSV(*corsOrigins),
+		SoakDuration:         soakDur,
+		RunbookSigningSecret: []byte(rbSecret),
+		Store:                st,
 		Auth:               authn,
 		Guardrails:         guardrails.NewEngine(),
 		Rules:              rules.NewEngine(),

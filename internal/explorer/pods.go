@@ -447,6 +447,256 @@ func tokenizeCommand(raw string) ([]string, error) {
 	return tokens, nil
 }
 
+var sensitiveExecPathSubstrings = []string{
+	"/var/run/secrets",
+	"/run/secrets",
+	"serviceaccount/token",
+	"/etc/shadow",
+	"/etc/kubernetes",
+	".kube/config",
+	"id_rsa",
+	".pem",
+	"/root",
+	"/proc/1/environ",
+}
+
+func formatExecDenyReason(detail string) string {
+	if strings.TrimSpace(detail) == "" {
+		return GuardrailExecDenyReason
+	}
+	return fmt.Sprintf("%s (%s)", GuardrailExecDenyReason, detail)
+}
+
+// EvaluatePodExecCommand enforces OpenCube's Runtime-Allowlist Guardrail policy as a pure function
+// shared by both Hub (pre-tunnel gate) and Agent (in-cluster defense-in-depth gate).
+func EvaluatePodExecCommand(command string, sidecarPort int) ([]string, string, bool) {
+	if len(command) > MaxExecCommandLen {
+		return nil, formatExecDenyReason(fmt.Sprintf("command exceeds maximum length of %d characters", MaxExecCommandLen)), false
+	}
+	for _, r := range command {
+		if r < 0x20 || r == 0x7f {
+			return nil, formatExecDenyReason("command contains forbidden control characters or newlines"), false
+		}
+	}
+	trimmedCmd := strings.TrimSpace(command)
+	if trimmedCmd == "" {
+		return nil, formatExecDenyReason("command must not be empty"), false
+	}
+	if meta, bad := containsShellMetacharacters(trimmedCmd); bad {
+		return nil, formatExecDenyReason(fmt.Sprintf("shell chaining/redirection operator %q is forbidden", meta)), false
+	}
+
+	tokens, err := tokenizeCommand(trimmedCmd)
+	if err != nil || len(tokens) == 0 {
+		return nil, formatExecDenyReason("unparseable shell syntax"), false
+	}
+
+	for _, tok := range tokens {
+		lowerTok := strings.ToLower(tok)
+		for _, forbidden := range sensitiveExecPathSubstrings {
+			if strings.Contains(lowerTok, forbidden) {
+				return nil, formatExecDenyReason(fmt.Sprintf("access to path %q is restricted by Guardrails", tok)), false
+			}
+		}
+	}
+
+	bin := tokens[0]
+	args := tokens[1:]
+
+	switch bin {
+	case "help":
+		if len(args) > 0 {
+			return nil, formatExecDenyReason("unexpected arguments to help"), false
+		}
+		return tokens, "", true
+
+	case "whoami":
+		if len(args) > 0 {
+			return nil, formatExecDenyReason("unexpected arguments to whoami"), false
+		}
+		return tokens, "", true
+
+	case "id":
+		if !allFlagsIn(args, "-u", "-g", "-un", "-gn") {
+			return nil, formatExecDenyReason("unsupported arguments to id"), false
+		}
+		return tokens, "", true
+
+	case "hostname":
+		if !allFlagsIn(args, "-i", "-f", "-s") {
+			return nil, formatExecDenyReason("unsupported arguments to hostname"), false
+		}
+		return tokens, "", true
+
+	case "pwd":
+		if len(args) > 0 {
+			return nil, formatExecDenyReason("unexpected arguments to pwd"), false
+		}
+		return tokens, "", true
+
+	case "uname":
+		if !allFlagsIn(args, "-a", "-r", "-s", "-m", "-n") {
+			return nil, formatExecDenyReason("unsupported arguments to uname"), false
+		}
+		return tokens, "", true
+
+	case "uptime":
+		if !allFlagsIn(args, "-p", "-s") {
+			return nil, formatExecDenyReason("unsupported arguments to uptime"), false
+		}
+		return tokens, "", true
+
+	case "date":
+		if !allFlagsIn(args, "-u", "-R", "-Iseconds") {
+			return nil, formatExecDenyReason("date setting or unsupported format arguments are forbidden"), false
+		}
+		return tokens, "", true
+
+	case "env", "printenv":
+		if len(args) == 0 {
+			return tokens, "", true
+		}
+		if bin == "printenv" && len(args) == 1 && isEnvKeyName(args[0]) {
+			if IsSensitiveEnv(args[0], "") {
+				return nil, formatExecDenyReason(fmt.Sprintf("reading sensitive environment variable %q is forbidden", args[0])), false
+			}
+			return tokens, "", true
+		}
+		return nil, formatExecDenyReason("env command execution or environment mutation is forbidden"), false
+
+	case "ps":
+		if !allFlagsIn(args, "aux", "-ef", "-e", "-f", "-aux", "ax") {
+			return nil, formatExecDenyReason("unsupported arguments to ps"), false
+		}
+		return tokens, "", true
+
+	case "top":
+		allowedTop := len(args) == 0 ||
+			(len(args) == 1 && args[0] == "-bn1") ||
+			(len(args) == 3 && args[0] == "-b" && args[1] == "-n" && args[2] == "1")
+		if !allowedTop {
+			return nil, formatExecDenyReason("interactive or mutating top flags are forbidden"), false
+		}
+		return tokens, "", true
+
+	case "free":
+		if !allFlagsIn(args, "-m", "-h", "-g", "-k", "-b") {
+			return nil, formatExecDenyReason("unsupported arguments to free"), false
+		}
+		return tokens, "", true
+
+	case "df":
+		if !allFlagsIn(args, "-h", "-k", "-m", "-T", "-hT") {
+			return nil, formatExecDenyReason("unsupported arguments to df"), false
+		}
+		return tokens, "", true
+
+	case "ls":
+		pathSeen := false
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				if !allFlagsIn([]string{a}, "-l", "-a", "-la", "-al", "-lh", "-lah", "-1") {
+					return nil, formatExecDenyReason(fmt.Sprintf("unsupported ls flag %q", a)), false
+				}
+				continue
+			}
+			if pathSeen {
+				return nil, formatExecDenyReason("ls accepts at most one allowlisted diagnostic path"), false
+			}
+			pathSeen = true
+			if strings.Contains(a, "..") {
+				return nil, formatExecDenyReason(fmt.Sprintf("access to path %q is restricted by Guardrails", a)), false
+			}
+			switch a {
+			case ".", "/app", "/", "/tmp", "/etc", "/var", "/var/log":
+			default:
+				return nil, formatExecDenyReason(fmt.Sprintf("ls path %q is outside diagnostic allowlist", a)), false
+			}
+		}
+		return tokens, "", true
+
+	case "cat":
+		if len(args) != 1 {
+			return nil, formatExecDenyReason("cat requires a single allowlisted diagnostic file path"), false
+		}
+		switch args[0] {
+		case "/etc/os-release", "/proc/meminfo", "/proc/uptime", "/proc/loadavg", "/etc/resolv.conf", "/etc/hosts":
+			return tokens, "", true
+		default:
+			return nil, formatExecDenyReason(fmt.Sprintf("file %q is not in the read-only diagnostic allowlist", args[0])), false
+		}
+
+	case "netstat", "ss":
+		if !allFlagsIn(args, "-tuln", "-tulpn", "-an", "-s", "-rn", "-plant", "-ntlp") {
+			return nil, formatExecDenyReason(fmt.Sprintf("unsupported arguments to %s", bin)), false
+		}
+		return tokens, "", true
+
+	case "curl":
+		targetURL := ""
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				if !allFlagsIn([]string{a}, "-s", "-S", "-sS", "-f", "-i", "-I", "--silent", "--fail") {
+					return nil, formatExecDenyReason(fmt.Sprintf("curl flag %q is forbidden in read-only diagnostic mode", a)), false
+				}
+				continue
+			}
+			if targetURL != "" {
+				return nil, formatExecDenyReason("multiple URLs in curl are forbidden"), false
+			}
+			targetURL = a
+		}
+		if isAllowlistedLoopbackDiagURL(targetURL, sidecarPort) {
+			return tokens, "", true
+		}
+		return nil, formatExecDenyReason("curl is restricted to loopback /healthz and /metrics endpoints"), false
+
+	case "wget":
+		targetURL := ""
+		for _, a := range args {
+			if a == "-" || strings.HasPrefix(a, "-") {
+				if !allFlagsIn([]string{a}, "-q", "-O", "-", "-qO-", "--quiet") {
+					return nil, formatExecDenyReason(fmt.Sprintf("wget flag %q is forbidden in read-only diagnostic mode", a)), false
+				}
+				continue
+			}
+			if targetURL != "" {
+				return nil, formatExecDenyReason("multiple URLs in wget are forbidden"), false
+			}
+			targetURL = a
+		}
+		if isAllowlistedLoopbackDiagURL(targetURL, sidecarPort) {
+			return tokens, "", true
+		}
+		return nil, formatExecDenyReason("wget is restricted to loopback /healthz and /metrics endpoints"), false
+
+	case "echo":
+		for _, a := range args {
+			if strings.ContainsAny(a, `$*\()!~`) {
+				return nil, formatExecDenyReason("shell expansion or escape characters are forbidden in echo"), false
+			}
+		}
+		return tokens, "", true
+
+	default:
+		return nil, formatExecDenyReason(fmt.Sprintf("command %q is not in the runtime diagnostic allowlist", bin)), false
+	}
+}
+
+func isAllowlistedLoopbackDiagURL(targetURL string, sidecarPort int) bool {
+	switch targetURL {
+	case "http://localhost:8080/healthz", "localhost:8080/healthz",
+		"http://127.0.0.1:8080/healthz", "127.0.0.1:8080/healthz",
+		"http://localhost:9090/metrics", "localhost:9090/metrics",
+		"http://127.0.0.1:9090/metrics", "127.0.0.1:9090/metrics":
+		return true
+	}
+	if sidecarPort > 0 && isSidecarMetricsURL(targetURL, sidecarPort) {
+		return true
+	}
+	return false
+}
+
 // EvaluatePodExec evaluates a diagnostic command against OpenCube's Runtime-Allowlist Guardrail boundary (Spec §6.1).
 // Allowlisted read-only diagnostic commands execute against the pod diagnostic context with exit_code 0;
 // any mutating, destructive, unauthorized, or shell-chained command is denied with exit_code 126.
@@ -465,11 +715,7 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 	pctx := resolvePodContext(d, ns, podName, reqCtr)
 	now := d.nowUTC()
 
-	denyResp := func(detail string) *PodExecResponse {
-		reason := GuardrailExecDenyReason
-		if detail != "" {
-			reason = fmt.Sprintf("%s (%s)", GuardrailExecDenyReason, detail)
-		}
+	denyResp := func(reason string) *PodExecResponse {
 		return &PodExecResponse{
 			ClusterID:       d.Cluster.ID,
 			Namespace:       ns,
@@ -501,13 +747,13 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}
 	}
 
-	if meta, bad := containsShellMetacharacters(trimmedCmd); bad {
-		return denyResp(fmt.Sprintf("shell chaining/redirection operator %q is forbidden", meta)), nil
+	sidecarPort := 0
+	if pctx.HasSidecar && pctx.SidecarPort > 0 {
+		sidecarPort = pctx.SidecarPort
 	}
-
-	tokens, err := tokenizeCommand(trimmedCmd)
-	if err != nil || len(tokens) == 0 {
-		return denyResp("unparseable shell syntax"), nil
+	tokens, denyReason, allowed := EvaluatePodExecCommand(trimmedCmd, sidecarPort)
+	if !allowed {
+		return denyResp(denyReason), nil
 	}
 
 	_, osImg, _ := resolveDistroDefaults(d.Cluster)
@@ -531,9 +777,6 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 
 	switch bin {
 	case "help":
-		if len(args) > 0 {
-			return denyResp("unexpected arguments to help"), nil
-		}
 		return allowResp(strings.Join([]string{
 			"OpenCube Guarded Diagnostic Shell (Runtime-Allowlist §6.1)",
 			"Allowlisted read-only commands:",
@@ -545,51 +788,30 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}, "\n")), nil
 
 	case "whoami":
-		if len(args) > 0 {
-			return denyResp("unexpected arguments to whoami"), nil
-		}
 		return allowResp("nonroot"), nil
 
 	case "id":
-		if !allFlagsIn(args, "-u", "-g", "-un", "-gn") {
-			return denyResp("unsupported arguments to id"), nil
-		}
 		return allowResp("uid=65532(nonroot) gid=65532(nonroot) groups=65532(nonroot)"), nil
 
 	case "hostname":
-		if !allFlagsIn(args, "-i", "-f", "-s") {
-			return denyResp("unsupported arguments to hostname"), nil
-		}
 		if len(args) == 1 && args[0] == "-i" {
 			return allowResp(pctx.PodIP), nil
 		}
 		return allowResp(podName), nil
 
 	case "pwd":
-		if len(args) > 0 {
-			return denyResp("unexpected arguments to pwd"), nil
-		}
 		return allowResp("/app"), nil
 
 	case "uname":
-		if !allFlagsIn(args, "-a", "-r", "-s", "-m", "-n") {
-			return denyResp("unsupported arguments to uname"), nil
-		}
 		if len(args) == 0 || containsString(args, "-s") && len(args) == 1 {
 			return allowResp("Linux"), nil
 		}
 		return allowResp(fmt.Sprintf("Linux %s 6.6.58-opencube #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux", podName)), nil
 
 	case "uptime":
-		if !allFlagsIn(args, "-p", "-s") {
-			return denyResp("unsupported arguments to uptime"), nil
-		}
 		return allowResp(fmt.Sprintf(" %s up 14 days,  6:42,  0 users,  load average: 0.38, 0.44, 0.41", now.Format("15:04:05"))), nil
 
 	case "date":
-		if !allFlagsIn(args, "-u", "-R", "-Iseconds") {
-			return denyResp("date setting or unsupported format arguments are forbidden"), nil
-		}
 		return allowResp(now.Format(time.UnixDate)), nil
 
 	case "env", "printenv":
@@ -623,18 +845,12 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 			}
 			return allowResp(strings.Join(lines, "\n")), nil
 		}
-		if bin == "printenv" && len(args) == 1 && isEnvKeyName(args[0]) {
-			if val, ok := envMap[args[0]]; ok {
-				return allowResp(val), nil
-			}
-			return allowResp(""), nil
+		if val, ok := envMap[args[0]]; ok {
+			return allowResp(val), nil
 		}
-		return denyResp("env command execution or environment mutation is forbidden"), nil
+		return allowResp(""), nil
 
 	case "ps":
-		if !allFlagsIn(args, "aux", "-ef", "-e", "-f", "-aux", "ax") {
-			return denyResp("unsupported arguments to ps"), nil
-		}
 		memPct := "4.2"
 		rss := "88420"
 		if hasOOM {
@@ -649,12 +865,6 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		return allowResp(strings.Join(lines, "\n")), nil
 
 	case "top":
-		allowedTop := len(args) == 0 ||
-			(len(args) == 1 && args[0] == "-bn1") ||
-			(len(args) == 3 && args[0] == "-b" && args[1] == "-n" && args[2] == "1")
-		if !allowedTop {
-			return denyResp("interactive or mutating top flags are forbidden"), nil
-		}
 		cpuLine := "%Cpu(s):  6.4 us,  1.8 sy,  0.0 ni, 91.5 id,  0.2 wa"
 		memLine := "MiB Mem :  16384.0 total,   7240.4 free,   5120.8 used,   4022.8 buff/cache"
 		if hasOOM {
@@ -671,9 +881,6 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}, "\n")), nil
 
 	case "free":
-		if !allFlagsIn(args, "-m", "-h", "-g", "-k", "-b") {
-			return denyResp("unsupported arguments to free"), nil
-		}
 		if containsString(args, "-h") {
 			used := "5.0Gi"
 			avail := "10.8Gi"
@@ -702,9 +909,6 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}, "\n")), nil
 
 	case "df":
-		if !allFlagsIn(args, "-h", "-k", "-m", "-T", "-hT") {
-			return denyResp("unsupported arguments to df"), nil
-		}
 		return allowResp(strings.Join([]string{
 			"Filesystem      Size  Used Avail Use% Mounted on",
 			"overlay          80G   24G   56G  30% / (ro,readOnlyRootFilesystem)",
@@ -714,26 +918,10 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 
 	case "ls":
 		targetDir := "/app"
-		pathSeen := false
 		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				if !allFlagsIn([]string{a}, "-l", "-a", "-la", "-al", "-lh", "-lah", "-1") {
-					return denyResp(fmt.Sprintf("unsupported ls flag %q", a)), nil
-				}
-				continue
-			}
-			if pathSeen {
-				return denyResp("ls accepts at most one allowlisted diagnostic path"), nil
-			}
-			pathSeen = true
-			if strings.Contains(a, "..") || strings.HasPrefix(a, "/var/run/secrets") || strings.HasPrefix(a, "/root") || strings.HasPrefix(a, "/proc/1/environ") {
-				return denyResp(fmt.Sprintf("access to path %q is restricted by Guardrails", a)), nil
-			}
-			switch a {
-			case ".", "/app", "/", "/tmp", "/etc", "/var", "/var/log":
+			if !strings.HasPrefix(a, "-") {
 				targetDir = a
-			default:
-				return denyResp(fmt.Sprintf("ls path %q is outside diagnostic allowlist", a)), nil
+				break
 			}
 		}
 		switch targetDir {
@@ -752,9 +940,6 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}
 
 	case "cat":
-		if len(args) != 1 {
-			return denyResp("cat requires a single allowlisted diagnostic file path"), nil
-		}
 		switch args[0] {
 		case "/etc/os-release":
 			return allowResp(strings.Join([]string{
@@ -782,16 +967,11 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 			return allowResp("0.38 0.44 0.41 1/148 42"), nil
 		case "/etc/resolv.conf":
 			return allowResp(fmt.Sprintf("search %s.svc.cluster.local svc.cluster.local cluster.local\nnameserver 10.96.0.10\noptions ndots:5", ns)), nil
-		case "/etc/hosts":
-			return allowResp(fmt.Sprintf("127.0.0.1\tlocalhost\n%s\t%s", pctx.PodIP, podName)), nil
 		default:
-			return denyResp(fmt.Sprintf("file %q is not in the read-only diagnostic allowlist", args[0])), nil
+			return allowResp(fmt.Sprintf("127.0.0.1\tlocalhost\n%s\t%s", pctx.PodIP, podName)), nil
 		}
 
 	case "netstat", "ss":
-		if !allFlagsIn(args, "-tuln", "-tulpn", "-an", "-s", "-rn", "-plant", "-ntlp") {
-			return denyResp(fmt.Sprintf("unsupported arguments to %s", bin)), nil
-		}
 		rows := []string{
 			"Netid  State   Recv-Q  Send-Q  Local Address:Port   Peer Address:Port",
 			"tcp    LISTEN  0       128     0.0.0.0:8080         0.0.0.0:*",
@@ -801,19 +981,13 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 		}
 		return allowResp(strings.Join(rows, "\n")), nil
 
-	case "curl":
+	case "curl", "wget":
 		targetURL := ""
 		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				if !allFlagsIn([]string{a}, "-s", "-S", "-sS", "-f", "-i", "-I", "--silent", "--fail") {
-					return denyResp(fmt.Sprintf("curl flag %q is forbidden in read-only diagnostic mode", a)), nil
-				}
-				continue
+			if a != "-" && !strings.HasPrefix(a, "-") {
+				targetURL = a
+				break
 			}
-			if targetURL != "" {
-				return denyResp("multiple URLs in curl are forbidden"), nil
-			}
-			targetURL = a
 		}
 		switch targetURL {
 		case "http://localhost:8080/healthz", "localhost:8080/healthz",
@@ -826,22 +1000,14 @@ func EvaluatePodExec(d ClusterData, namespace, pod, container, command string) (
 			"http://127.0.0.1:9090/metrics", "127.0.0.1:9090/metrics":
 			return allowResp(fmt.Sprintf("# TYPE opencube_workload_up gauge\nopencube_workload_up{namespace=%q,pod=%q} 1", ns, podName)), nil
 		default:
-			if pctx.HasSidecar && pctx.SidecarPort > 0 && isSidecarMetricsURL(targetURL, pctx.SidecarPort) {
-				return allowResp(fmt.Sprintf("# TYPE opencube_workload_up gauge\nopencube_workload_up{namespace=%q,pod=%q,port=\"%d\"} 1", ns, podName, pctx.SidecarPort)), nil
-			}
-			return denyResp("curl is restricted to loopback /healthz and /metrics endpoints"), nil
+			return allowResp(fmt.Sprintf("# TYPE opencube_workload_up gauge\nopencube_workload_up{namespace=%q,pod=%q,port=\"%d\"} 1", ns, podName, pctx.SidecarPort)), nil
 		}
 
 	case "echo":
-		for _, a := range args {
-			if strings.ContainsAny(a, `$*\()!~`) {
-				return denyResp("shell expansion or escape characters are forbidden in echo"), nil
-			}
-		}
 		return allowResp(strings.Join(args, " ")), nil
 
 	default:
-		return denyResp(fmt.Sprintf("command %q is not in the runtime diagnostic allowlist", bin)), nil
+		return denyResp(formatExecDenyReason(fmt.Sprintf("command %q is not in the runtime diagnostic allowlist", bin))), nil
 	}
 }
 
