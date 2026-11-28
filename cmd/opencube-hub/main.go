@@ -34,7 +34,11 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", envOr("OPENCUBE_LISTEN", ":8080"), "HTTP listen address")
+	defaultListen := ":8080"
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		defaultListen = ":" + strings.TrimPrefix(port, ":")
+	}
+	listen := flag.String("listen", envOr("OPENCUBE_LISTEN", defaultListen), "HTTP listen address")
 	dbDriver := flag.String("db-driver", envOr("OPENCUBE_DB_DRIVER", "sqlite"), "Database driver: sqlite or postgres")
 	dbPath := flag.String("db", envOr("OPENCUBE_DB", "./opencube-hub.db"), "SQLite database path (used when --db-driver=sqlite)")
 	databaseURL := flag.String("database-url", os.Getenv("OPENCUBE_DATABASE_URL"), "PostgreSQL connection URL (required when --db-driver=postgres)")

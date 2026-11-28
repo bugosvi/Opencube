@@ -1,28 +1,28 @@
-# OpenCube V3 Disconnected / Air-Gap Container Image Bundle Manifest
+# OpenCube V4 Disconnected / Air-Gap Container Image Bundle Manifest
 # Mirror these images into your internal private OCI registry (e.g. harbor.corp.internal/opencube)
 # using skopeo, crane, or oras before applying opencube-airgap-hub.yaml and spire-spiffe-agent.yaml.
 apiVersion: opencube.io/v1alpha1
 kind: AirgapImageBundle
 metadata:
-  name: opencube-v0.3.0-airgap-bundle
-  version: v0.3.0
+  name: opencube-v0.4.0-airgap-bundle
+  version: v0.4.0
 spec:
   targetRegistryExample: registry.airgap.internal/opencube
   zeroPublicEgressRequired: true
   images:
     - name: opencube-hub
-      source: ghcr.io/bugosvi/opencube-hub:v0.3.0
-      target: registry.airgap.internal/opencube/opencube-hub:v0.3.0
+      source: ghcr.io/bugosvi/opencube-hub:v0.4.0
+      target: registry.airgap.internal/opencube/opencube-hub:v0.4.0
       component: control-plane
       required: true
     - name: opencube-agent
-      source: ghcr.io/bugosvi/opencube-agent:v0.3.0
-      target: registry.airgap.internal/opencube/opencube-agent:v0.3.0
+      source: ghcr.io/bugosvi/opencube-agent:v0.4.0
+      target: registry.airgap.internal/opencube/opencube-agent:v0.4.0
       component: cluster-agent
       required: true
     - name: opencube-sidecar
-      source: ghcr.io/bugosvi/opencube-sidecar:v0.3.0
-      target: registry.airgap.internal/opencube/opencube-sidecar:v0.3.0
+      source: ghcr.io/bugosvi/opencube-sidecar:v0.4.0
+      target: registry.airgap.internal/opencube/opencube-sidecar:v0.4.0
       component: workload-sidecar
       required: false
     - name: spire-agent

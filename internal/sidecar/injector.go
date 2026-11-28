@@ -19,7 +19,7 @@ const (
 	AnnotationLogTailLines   = "opencube.io/sidecar-log-tail-lines"
 	SidecarContainerName     = "opencube-observer-sidecar"
 	SidecarTmpVolumeName     = "opencube-sidecar-tmp"
-	DefaultSidecarImage      = "ghcr.io/bugosvi/opencube-sidecar:v0.2.0"
+	DefaultSidecarImage      = "ghcr.io/bugosvi/opencube-sidecar:v0.4.0"
 	DefaultAgentForwardURL   = "http://opencube-agent.opencube-system.svc:9091/v1/observations"
 )
 

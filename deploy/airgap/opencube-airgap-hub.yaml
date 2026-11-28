@@ -84,7 +84,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hub
-          image: registry.airgap.internal/opencube/opencube-hub:v0.3.0
+          image: registry.airgap.internal/opencube/opencube-hub:v0.4.0
           imagePullPolicy: IfNotPresent
           args:
             - "--listen=:8080"
@@ -92,7 +92,7 @@ spec:
             - "--enable-dev-oidc=false"
             - "--db=/data/opencube-hub.db"
             - "--repos-dir=/data/gitops-repos"
-            - "--agent-image=registry.airgap.internal/opencube/opencube-agent:v0.3.0"
+            - "--agent-image=registry.airgap.internal/opencube/opencube-agent:v0.4.0"
           env:
             - name: SSL_CERT_FILE
               value: /etc/opencube/certs/ca-certificates.crt

@@ -963,7 +963,7 @@ func buildWorkloadsWithNodes(d ClusterData, nodes []NodeInfo) WorkloadsView {
 	age := formatAge(now, cls.CreatedAt)
 	ver := d.HubVersion
 	if strings.TrimSpace(ver) == "" {
-		ver = "v0.3.0"
+		ver = "v0.4.0"
 	}
 	if cls.AgentStatus != nil && strings.TrimSpace(cls.AgentStatus.Version) != "" {
 		ver = strings.TrimSpace(cls.AgentStatus.Version)
