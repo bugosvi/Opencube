@@ -97,6 +97,47 @@ func loadConfig() cliConfig {
 	return cfg
 }
 
+func writeFileAtomic0600(outPath string, data []byte) error {
+	dir := filepath.Dir(outPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create parent directory: %w", err)
+		}
+	} else {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, ".opencube-kubeconfig-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		return fmt.Errorf("chmod temp file 0600: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	renamed = true
+	return nil
+}
+
 func saveConfig(cfg cliConfig) error {
 	p, err := configFilePath()
 	if err != nil {
@@ -426,6 +467,47 @@ func newClusterCmd() *cobra.Command {
 		},
 	}
 
+	var kubeconfigOut string
+	kubeconfigCmd := &cobra.Command{
+		Use:   "kubeconfig <id-or-name>",
+		Short: "Export OIDC-backed Kubernetes kubeconfig YAML for a registered cluster",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			outPath := strings.TrimSpace(kubeconfigOut)
+			if cmd.Flags().Changed("output") && outPath == "" {
+				return fmt.Errorf("--output path must not be empty")
+			}
+			var res struct {
+				ClusterID      string `json:"cluster_id"`
+				ClusterName    string `json:"cluster_name"`
+				Filename       string `json:"filename"`
+				KubeconfigYAML string `json:"kubeconfig_yaml"`
+			}
+			if err := apiCall(http.MethodGet, "/api/v1/clusters/"+url.PathEscape(args[0])+"/kubeconfig", nil, &res); err != nil {
+				return err
+			}
+			if strings.TrimSpace(res.KubeconfigYAML) == "" {
+				return fmt.Errorf("hub returned empty kubeconfig YAML for cluster %q", args[0])
+			}
+			if outPath != "" {
+				if err := writeFileAtomic0600(outPath, []byte(res.KubeconfigYAML)); err != nil {
+					return fmt.Errorf("write kubeconfig file: %w", err)
+				}
+				if flagJSON {
+					return printJSON(res)
+				}
+				fmt.Printf("Exported kubeconfig for cluster %s (%s) to %s\n", res.ClusterName, res.ClusterID, outPath)
+				return nil
+			}
+			if flagJSON {
+				return printJSON(res)
+			}
+			fmt.Print(res.KubeconfigYAML)
+			return nil
+		},
+	}
+	kubeconfigCmd.Flags().StringVarP(&kubeconfigOut, "output", "o", "", "Write kubeconfig YAML to file (permissions 0600)")
+
 	var provTenantID, provInfra, provK8sVer, provEnv, provRegion, provInstanceType, provClusterClass, provCAPINamespace, provGitProvider, provGitTopology, provRepoURL, provPolicyRepoURL, provBaseBranch, provManifestRoot, provArgoMode, provArgoURL, provArgoApp, provMonURL, provPromURL string
 	var provWorkers, provCPNodes int
 	provisionCmd := &cobra.Command{
@@ -494,7 +576,7 @@ func newClusterCmd() *cobra.Command {
 	provisionCmd.Flags().StringVar(&provMonURL, "monitoring-url", "", "Grafana/Datadog workload dashboard URL")
 	provisionCmd.Flags().StringVar(&provPromURL, "prometheus-url", "", "Prometheus API URL")
 
-	clusterCmd.AddCommand(importCmd, provisionCmd, listCmd, getCmd, deleteCmd, manifestCmd, capiManifestCmd)
+	clusterCmd.AddCommand(importCmd, provisionCmd, listCmd, getCmd, deleteCmd, manifestCmd, capiManifestCmd, kubeconfigCmd)
 	return clusterCmd
 }
 

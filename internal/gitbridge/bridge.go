@@ -36,9 +36,15 @@ type Config struct {
 	HTTPClient    *http.Client
 }
 
+const (
+	maxClusterManifestFiles     = 64
+	maxClusterManifestBlobBytes = 256 << 10 // 256 KiB per manifest file
+	maxLsTreeBytes              = 4 << 20   // 4 MiB cap on ls-tree output
+)
+
 type Bridge struct {
 	cfg     Config
-	localMu sync.Mutex
+	localMu sync.RWMutex
 }
 
 func NewBridge(cfg Config) *Bridge {
@@ -101,6 +107,8 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 	}
 	switch binding.Provider {
 	case domain.GitProviderLocal:
+		b.localMu.RLock()
+		defer b.localMu.RUnlock()
 		repoPath, err := b.resolveLocalPath(binding)
 		if err != nil {
 			return "", false
@@ -176,6 +184,125 @@ func (b *Bridge) ReadManifest(ctx context.Context, binding *domain.GitBinding, r
 	default:
 		return "", false
 	}
+}
+
+// ListClusterManifests reads committed YAML manifests under binding.ManifestRoot on binding.BaseBranch
+// for local GitOps repositories without touching any live working tree.
+func (b *Bridge) ListClusterManifests(ctx context.Context, binding *domain.GitBinding) map[string]string {
+	out := make(map[string]string)
+	if b == nil || binding == nil || binding.Provider != domain.GitProviderLocal {
+		return out
+	}
+	baseBranch := strings.TrimSpace(binding.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	if err := domain.ValidateGitBranchName(baseBranch); err != nil {
+		return out
+	}
+	manifestRoot := strings.TrimSpace(binding.ManifestRoot)
+	if manifestRoot == "" {
+		manifestRoot = "workloads"
+	}
+	if err := domain.ValidateRelativePath(manifestRoot); err != nil {
+		return out
+	}
+	cleanRoot := strings.Trim(strings.TrimSuffix(manifestRoot, "/"), "/")
+
+	b.localMu.RLock()
+	defer b.localMu.RUnlock()
+
+	repoPath, err := b.resolveLocalPath(binding)
+	if err != nil {
+		return out
+	}
+	if gitInfo, err := os.Lstat(filepath.Join(repoPath, ".git")); err != nil || gitInfo.Mode()&os.ModeSymlink != 0 {
+		return out
+	}
+	lsBytes, ok := runGitLimited(ctx, repoPath, maxLsTreeBytes, "ls-tree", "-r", "-z", baseBranch, "--", cleanRoot)
+	if !ok {
+		return out
+	}
+	count := 0
+	for _, rawEntry := range bytes.Split(lsBytes, []byte{0}) {
+		if len(rawEntry) == 0 {
+			continue
+		}
+		tabIdx := bytes.IndexByte(rawEntry, '\t')
+		if tabIdx <= 0 || tabIdx >= len(rawEntry)-1 {
+			continue
+		}
+		metaFields := strings.Fields(string(rawEntry[:tabIdx]))
+		if len(metaFields) != 3 {
+			continue
+		}
+		mode, objType, sha := metaFields[0], metaFields[1], metaFields[2]
+		if (mode != "100644" && mode != "100755") || objType != "blob" || !isGitObjectSHA(sha) {
+			continue
+		}
+		p := string(rawEntry[tabIdx+1:])
+		if p != cleanRoot && !strings.HasPrefix(p, cleanRoot+"/") {
+			continue
+		}
+		if !strings.HasSuffix(p, ".yaml") && !strings.HasSuffix(p, ".yml") {
+			continue
+		}
+		if err := domain.ValidateRelativePath(p); err != nil {
+			continue
+		}
+		blobBytes, ok := runGitLimited(ctx, repoPath, maxClusterManifestBlobBytes, "cat-file", "blob", sha)
+		if !ok {
+			continue
+		}
+		rawYAML := string(blobBytes)
+		if strings.TrimSpace(rawYAML) == "" {
+			continue
+		}
+		out[p] = rawYAML
+		count++
+		if count >= maxClusterManifestFiles {
+			break
+		}
+	}
+	return out
+}
+
+func isGitObjectSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func runGitLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, bool) {
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", args...)
+	cmd.Dir = dir
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, false
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		cancel()
+		_ = cmd.Wait()
+		return nil, false
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil || waitErr != nil {
+		return nil, false
+	}
+	return data, true
 }
 
 func (b *Bridge) OpenProposalPR(ctx context.Context, binding *domain.GitBinding, proposal *domain.Proposal) (*PRResult, error) {
@@ -269,6 +396,32 @@ func validateClusterIDPathSegment(clusterID string) error {
 	return nil
 }
 
+func evalSymlinksOrAncestor(absPath string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		return resolved, nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	cur := absPath
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolvedParent, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolvedParent}, tail...)
+			return filepath.Join(parts...), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+}
+
 func (b *Bridge) resolveLocalPath(binding *domain.GitBinding) (string, error) {
 	if err := validateClusterIDPathSegment(binding.ClusterID); err != nil {
 		return "", err
@@ -281,13 +434,34 @@ func (b *Bridge) resolveLocalPath(binding *domain.GitBinding) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve local repos base dir: %w", err)
 	}
-	repoPath, err := filepath.Abs(filepath.Clean(filepath.Join(absBase, binding.ClusterID)))
+	resolvedBase, err := evalSymlinksOrAncestor(absBase)
+	if err != nil {
+		return "", fmt.Errorf("resolve symlinks for local repos base dir: %w", err)
+	}
+	repoPath, err := filepath.Abs(filepath.Clean(filepath.Join(resolvedBase, binding.ClusterID)))
 	if err != nil {
 		return "", fmt.Errorf("resolve local repo path: %w", err)
 	}
-	rel, err := filepath.Rel(absBase, repoPath)
+	rel, err := filepath.Rel(resolvedBase, repoPath)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("local repo path for cluster %q escapes base directory", binding.ClusterID)
+	}
+	fi, lstatErr := os.Lstat(repoPath)
+	if lstatErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("local repo path for cluster %q must not be a symlink", binding.ClusterID)
+		}
+		evalRepo, err := filepath.EvalSymlinks(repoPath)
+		if err != nil {
+			return "", fmt.Errorf("resolve symlinks for local repo path: %w", err)
+		}
+		relEval, err := filepath.Rel(resolvedBase, evalRepo)
+		if err != nil || relEval == "." || relEval == ".." || strings.HasPrefix(relEval, ".."+string(filepath.Separator)) || filepath.IsAbs(relEval) {
+			return "", fmt.Errorf("resolved local repo path for cluster %q escapes base directory", binding.ClusterID)
+		}
+		repoPath = evalRepo
+	} else if !os.IsNotExist(lstatErr) {
+		return "", fmt.Errorf("stat local repo path: %w", lstatErr)
 	}
 	return repoPath, nil
 }

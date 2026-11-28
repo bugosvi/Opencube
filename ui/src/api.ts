@@ -1,3 +1,10 @@
+export interface Principal {
+  actor_id: string;
+  name?: string;
+  role: 'admin' | 'operator' | 'viewer' | string;
+  tenant_id?: string;
+}
+
 export interface HubOverview {
   hub_mode: 'single' | 'multi';
   version: string;
@@ -80,6 +87,7 @@ export interface Cluster {
   distribution: string;
   environment: string;
   api_server_url?: string;
+  labels?: Record<string, string>;
   onboarding_path: 'import' | 'capi' | 'rancher' | string;
   rancher_cluster_id?: string;
   rancher_ui_url?: string;
@@ -109,6 +117,9 @@ export interface GuardrailPolicy {
   scope: 'global' | 'cluster' | 'namespace' | 'label-selector';
   cluster_id?: string;
   namespace?: string;
+  match?: {
+    labels?: Record<string, string>;
+  };
   priority: number;
   effect: 'deny' | 'propose' | 'auto-git';
   constraints: {
@@ -253,6 +264,288 @@ export interface ProviderCatalog {
   compatibility_matrix: CompatibilityEntry[];
 }
 
+// --- Cluster Explorer Models ---
+
+export interface KubeconfigExport {
+  cluster_id: string;
+  cluster_name: string;
+  context_name?: string;
+  filename: string;
+  kubeconfig_yaml: string;
+}
+
+export interface ClusterSummary {
+  cluster_id: string;
+  cluster_name: string;
+  tenant_id: string;
+  distribution: string;
+  environment: string;
+  onboarding_path: string;
+  api_server_url: string;
+  kubernetes_version: string;
+  status: string;
+  agent_health: string;
+  argo_sync_status: string;
+  argo_health_status: string;
+  git_repo_url?: string;
+  git_branch?: string;
+  node_count: number;
+  ready_nodes: number;
+  namespace_count: number;
+  protected_ns_count: number;
+  deployment_count: number;
+  pod_count: number;
+  running_pods: number;
+  degraded_pods: number;
+  pod_capacity: number;
+  pod_used_pct: number;
+  crd_count: number;
+  service_count: number;
+  sidecar_count: number;
+  open_incidents: number;
+  pending_proposals: number;
+  cpu_capacity_cores: number;
+  cpu_used_cores: number;
+  cpu_used_pct: number;
+  mem_capacity_gib: number;
+  mem_used_gib: number;
+  mem_used_pct: number;
+}
+
+export interface NodeInfo {
+  name: string;
+  status: string;
+  roles: string[];
+  version: string;
+  os_image: string;
+  container_runtime: string;
+  cpu_capacity: number;
+  cpu_used_pct: number;
+  mem_capacity: string;
+  mem_capacity_gib: number;
+  mem_used_pct: number;
+  age: string;
+  internal_ip: string;
+}
+
+export interface NamespaceInfo {
+  name: string;
+  status: string;
+  protected: boolean;
+  protection_reason?: string;
+  deployment_count: number;
+  pod_count: number;
+  sidecar_count: number;
+  open_incidents: number;
+  age: string;
+  labels?: Record<string, string>;
+}
+
+export interface WorkloadDeployment {
+  name: string;
+  namespace: string;
+  kind: string;
+  status: string;
+  ready_replicas: number;
+  desired_replicas: number;
+  ready: string;
+  image: string;
+  containers: string[];
+  cpu_request: string;
+  memory_limit: string;
+  restarts: number;
+  age: string;
+  has_sidecar: boolean;
+  sidecar_id?: string;
+  source: string;
+  active_incident_id?: string;
+  active_signal_type?: string;
+  primary_pod: string;
+  manifest_yaml: string;
+}
+
+export interface WorkloadPod {
+  name: string;
+  namespace: string;
+  workload_name: string;
+  workload_kind: string;
+  status: string;
+  ready_replicas: string;
+  ready_containers: number;
+  total_containers: number;
+  image: string;
+  containers: string[];
+  restarts: number;
+  node: string;
+  ip: string;
+  age: string;
+  has_sidecar: boolean;
+  sidecar_id?: string;
+  manifest_yaml: string;
+}
+
+export interface WorkloadsView {
+  cluster_id: string;
+  deployments: WorkloadDeployment[];
+  pods: WorkloadPod[];
+}
+
+export interface ServiceInfo {
+  name: string;
+  namespace: string;
+  type: string;
+  cluster_ip: string;
+  external_ip?: string;
+  ports: string[];
+  selector: Record<string, string>;
+  age: string;
+  manifest_yaml: string;
+}
+
+export interface ClusterEvent {
+  id: string;
+  type: 'Normal' | 'Warning' | string;
+  reason: string;
+  namespace: string;
+  object: string;
+  source: string;
+  message: string;
+  count: number;
+  last_seen: string;
+}
+
+export interface CRDInfo {
+  name: string;
+  group: string;
+  version: string;
+  kind: string;
+  scope: 'Namespaced' | 'Cluster' | string;
+  short_names?: string[];
+  instance_count: number;
+  description: string;
+}
+
+export interface CRDInstanceItem {
+  name: string;
+  namespace?: string;
+  kind: string;
+  api_version: string;
+  status?: string;
+  summary: string;
+  age: string;
+  created_at?: string;
+  manifest_yaml: string;
+}
+
+export interface CRDInstancesResponse {
+  cluster_id: string;
+  crd: CRDInfo;
+  crd_name?: string;
+  group?: string;
+  version?: string;
+  kind?: string;
+  scope?: string;
+  instances: CRDInstanceItem[];
+}
+
+export interface PodLogLine {
+  timestamp?: string;
+  stream: string;
+  level: 'INFO' | 'WARN' | 'ERROR' | string;
+  message: string;
+}
+
+export interface PodLogsResponse {
+  cluster_id: string;
+  namespace: string;
+  pod: string;
+  container: string;
+  containers: string[];
+  has_sidecar: boolean;
+  lines: PodLogLine[];
+}
+
+export interface PodExecResponse {
+  cluster_id: string;
+  namespace: string;
+  pod: string;
+  container: string;
+  command: string;
+  allowed: boolean;
+  guardrail_effect: 'runtime-allowlist' | 'deny' | string;
+  exit_code: number;
+  stdout?: string;
+  stderr?: string;
+  reason?: string;
+  executed_at: string;
+}
+
+export interface CrossClusterProposalResponse {
+  coordination_id: string;
+  affected_clusters: number;
+  canary_cluster_id: string;
+  proposals: Proposal[];
+}
+
+export type NavSection =
+  | 'explorer-dashboard'
+  | 'explorer-nodes'
+  | 'explorer-namespaces'
+  | 'explorer-workloads'
+  | 'explorer-crds'
+  | 'explorer-services'
+  | 'proposals'
+  | 'incidents'
+  | 'policies'
+  | 'sidecars'
+  | 'audit'
+  | 'fleet-clusters'
+  | 'tenants'
+  | 'providers';
+
+export const NAV_LABELS: Record<NavSection, { group: string; title: string }> = {
+  'explorer-dashboard': { group: 'Cluster Explorer', title: 'Cluster Dashboard' },
+  'explorer-nodes': { group: 'Cluster Explorer', title: 'Nodes' },
+  'explorer-namespaces': { group: 'Cluster Explorer', title: 'Namespaces' },
+  'explorer-workloads': { group: 'Cluster Explorer', title: 'Workloads & Pods' },
+  'explorer-crds': { group: 'Cluster Explorer', title: 'CustomResourceDefinitions' },
+  'explorer-services': { group: 'Cluster Explorer', title: 'Services & Events' },
+  proposals: { group: 'Agentic GitOps & Guardrails', title: 'Proposals & PRs' },
+  incidents: { group: 'Agentic GitOps & Guardrails', title: 'Incidents & LLM RCA' },
+  policies: { group: 'Agentic GitOps & Guardrails', title: 'Guardrail Policies' },
+  sidecars: { group: 'Agentic GitOps & Guardrails', title: 'Opt-In Sidecars' },
+  audit: { group: 'Agentic GitOps & Guardrails', title: 'Audit Trail' },
+  'fleet-clusters': { group: 'Fleet & Platform', title: 'Cluster Management' },
+  tenants: { group: 'Fleet & Platform', title: 'Tenants & Hub-of-Hubs' },
+  providers: { group: 'Fleet & Platform', title: 'Providers & Ecosystem' },
+};
+
+export function safeHttpUrl(u?: string): string | undefined {
+  if (!u) return undefined;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function downloadTextFile(filename: string, content: string, mimeType = 'text/plain;charset=utf-8'): void {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '-') || 'download.txt';
+  const blob = new Blob([content], { type: mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -276,7 +569,7 @@ export async function apiFetch<T>(path: string, token: string, init?: RequestIni
   const resp = await fetch(path, { ...init, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new ApiError(resp.status, data.error || `HTTP ${resp.status}`);
+    throw new ApiError(resp.status, (data as { error?: string }).error || `HTTP ${resp.status}`);
   }
   return data as T;
 }

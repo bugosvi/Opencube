@@ -295,3 +295,114 @@ func TestGitHubAndGitLabProvidersAndSCPURLs(t *testing.T) {
 		t.Fatalf("GitLab MergeProposalPR: sha=%q err=%v", glSHA, err)
 	}
 }
+
+func TestListClusterManifests_DiscoverySymlinksNonYAMLAndCap(t *testing.T) {
+	ctx := context.Background()
+	reposDir := t.TempDir()
+	outsideDir := t.TempDir()
+	bridge := NewBridge(Config{LocalReposDir: reposDir})
+
+	binding := &domain.GitBinding{
+		ClusterID:    "cls-manifests",
+		Provider:     domain.GitProviderLocal,
+		Topology:     domain.GitTopologyRepoPerCluster,
+		RepoURL:      "https://git.acme.internal/gitops/manifests",
+		BaseBranch:   "main",
+		ManifestRoot: "workloads",
+	}
+
+	repoPath, err := bridge.EnsureLocalRepo(ctx, binding)
+	if err != nil {
+		t.Fatalf("EnsureLocalRepo: %v", err)
+	}
+
+	// 1. Committed valid YAML + YML under workloads/
+	validYAML := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: payments\n"
+	validYML := "apiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: ledger\n  namespace: payments\n"
+	if err := os.MkdirAll(filepath.Join(repoPath, "workloads", "payments"), 0o755); err != nil {
+		t.Fatalf("mkdir workloads/payments: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "workloads", "payments", "api.yaml"), []byte(validYAML), 0o644); err != nil {
+		t.Fatalf("write api.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "workloads", "payments", "ledger.yml"), []byte(validYML), 0o644); err != nil {
+		t.Fatalf("write ledger.yml: %v", err)
+	}
+
+	// 2. Non-YAML file under workloads/ and YAML file outside workloads/
+	if err := os.WriteFile(filepath.Join(repoPath, "workloads", "payments", "notes.txt"), []byte("ignore me\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoPath, "other"), 0o755); err != nil {
+		t.Fatalf("mkdir other: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "other", "outside.yaml"), []byte(validYAML), 0o644); err != nil {
+		t.Fatalf("write outside.yaml: %v", err)
+	}
+
+	// 3. Committed symlink inside workloads/ pointing outside repo (git mode 120000)
+	secretTarget := filepath.Join(outsideDir, "secret.yaml")
+	if err := os.WriteFile(secretTarget, []byte("secret: leaked\n"), 0o644); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	if err := os.Symlink(secretTarget, filepath.Join(repoPath, "workloads", "payments", "evil-link.yaml")); err != nil {
+		t.Fatalf("symlink evil-link.yaml: %v", err)
+	}
+
+	// 4. Oversized YAML blob (> 256 KiB cap)
+	oversized := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: huge\n# " + strings.Repeat("A", maxClusterManifestBlobBytes+1024) + "\n"
+	if err := os.WriteFile(filepath.Join(repoPath, "workloads", "payments", "oversized.yaml"), []byte(oversized), 0o644); err != nil {
+		t.Fatalf("write oversized.yaml: %v", err)
+	}
+
+	if _, err := runGit(ctx, repoPath, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v", err)
+	}
+	if _, err := runGit(ctx, repoPath, "-c", "user.name=Test", "-c", "user.email=test@opencube.io", "commit", "-m", "add test manifests"); err != nil {
+		t.Fatalf("git commit: %v", err)
+	}
+
+	// 5. Untracked working tree YAML must NOT be returned
+	if err := os.WriteFile(filepath.Join(repoPath, "workloads", "payments", "untracked.yaml"), []byte(validYAML), 0o644); err != nil {
+		t.Fatalf("write untracked.yaml: %v", err)
+	}
+
+	got := bridge.ListClusterManifests(ctx, binding)
+	if len(got) != 2 {
+		t.Fatalf("expected exactly 2 committed regular YAML blobs, got %d: %v", len(got), got)
+	}
+	if _, ok := got["workloads/payments/api.yaml"]; !ok {
+		t.Fatalf("expected workloads/payments/api.yaml to be discovered")
+	}
+	if _, ok := got["workloads/payments/ledger.yml"]; !ok {
+		t.Fatalf("expected workloads/payments/ledger.yml to be discovered")
+	}
+	for _, forbidden := range []string{
+		"workloads/payments/notes.txt",
+		"other/outside.yaml",
+		"workloads/payments/evil-link.yaml",
+		"workloads/payments/oversized.yaml",
+		"workloads/payments/untracked.yaml",
+	} {
+		if _, exists := got[forbidden]; exists {
+			t.Fatalf("expected %q to be excluded from ListClusterManifests", forbidden)
+		}
+	}
+
+	// 6. Symlinked cluster repo directory must be rejected by resolveLocalPath & ListClusterManifests
+	if err := os.Symlink(repoPath, filepath.Join(reposDir, "cls-symlink")); err != nil {
+		t.Fatalf("symlink cls-symlink: %v", err)
+	}
+	symBinding := &domain.GitBinding{
+		ClusterID:    "cls-symlink",
+		Provider:     domain.GitProviderLocal,
+		BaseBranch:   "main",
+		ManifestRoot: "workloads",
+	}
+	if _, err := bridge.LocalRepoPath(symBinding); err == nil {
+		t.Fatalf("expected symlinked cluster repo path to be rejected")
+	}
+	if symOut := bridge.ListClusterManifests(ctx, symBinding); len(symOut) != 0 {
+		t.Fatalf("expected empty result for symlinked cluster repo, got %d items", len(symOut))
+	}
+}

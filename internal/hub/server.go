@@ -39,6 +39,7 @@ const (
 
 var (
 	rolesHumanAll   = []auth.Role{auth.RoleAdmin, auth.RoleOperator, auth.RoleViewer}
+	rolesHumanRead  = rolesHumanAll
 	rolesHumanWrite = []auth.Role{auth.RoleAdmin, auth.RoleOperator}
 	rolesAdminOnly  = []auth.Role{auth.RoleAdmin}
 	rolesHeartbeat  = []auth.Role{auth.RoleAgent, auth.RoleAdmin}
@@ -175,6 +176,19 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/clusters/{id}/agent-manifest", s.requireRole(rolesHumanWrite, s.handleClusterAgentManifest))
 	s.mux.Handle("GET /api/v1/clusters/{id}/argo-manifest", s.requireRole(rolesHumanAll, s.handleClusterArgoManifest))
 	s.mux.Handle("GET /api/v1/clusters/{id}/capi-manifest", s.requireRole(rolesHumanAll, s.handleClusterCAPIManifest))
+	s.mux.Handle("GET /api/v1/clusters/{id}/kubeconfig", s.requireRole(rolesHumanRead, s.handleExportClusterKubeconfig))
+
+	// Cluster Explorer endpoints (human read + guarded pod exec)
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/summary", s.requireRole(rolesHumanRead, s.handleExplorerSummary))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/nodes", s.requireRole(rolesHumanRead, s.handleExplorerNodes))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/namespaces", s.requireRole(rolesHumanRead, s.handleExplorerNamespaces))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/workloads", s.requireRole(rolesHumanRead, s.handleExplorerWorkloads))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/services", s.requireRole(rolesHumanRead, s.handleExplorerServices))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/events", s.requireRole(rolesHumanRead, s.handleExplorerEvents))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/crds", s.requireRole(rolesHumanRead, s.handleExplorerCRDs))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/crds/{crd_name}/instances", s.requireRole(rolesHumanRead, s.handleExplorerCRDInstances))
+	s.mux.Handle("GET /api/v1/clusters/{id}/explorer/pods/{namespace}/{pod}/logs", s.requireRole(rolesHumanRead, s.handleExplorerPodLogs))
+	s.mux.Handle("POST /api/v1/clusters/{id}/explorer/pods/{namespace}/{pod}/exec", s.requireRole(rolesHumanWrite, s.handleExplorerPodExec))
 
 	s.mux.Handle("GET /api/v1/policies", s.requireRole(rolesHumanAll, s.handleListPolicies))
 	s.mux.Handle("POST /api/v1/policies", s.requireRole(rolesHumanWrite, s.handleUpsertPolicy))
